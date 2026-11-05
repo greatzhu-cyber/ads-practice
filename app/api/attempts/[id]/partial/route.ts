@@ -1,0 +1,3 @@
+import {getPaper} from '@/lib/server/catalog';
+import {identity,json,failure,checkOrigin,findAttempt,savePartial,publicAttempt} from '@/lib/server/store';
+export async function POST(req:Request,{params}:{params:Promise<{id:string}>}){try{checkOrigin(req);const row=await findAttempt((await params).id,identity(req)),body=await req.json() as {questionIds?:unknown};if(body.questionIds!==undefined&&(!Array.isArray(body.questionIds)||body.questionIds.some(x=>typeof x!=='string')))return json({error:'题目选择格式错误。'},400);const next=await savePartial(row,getPaper(row.paper_id)!,body.questionIds as string[]|undefined);return json(publicAttempt(next),201);}catch(e){return failure(e)}}

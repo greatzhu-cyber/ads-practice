@@ -1,0 +1,55 @@
+import { env } from 'cloudflare:workers';
+import type { Answer, Attempt, Grade, Paper, Scope } from '../types';
+import { getPaper } from './catalog';
+import { answeredScope, scopeScore, selectedAnswers } from './scope';
+import { aggregate, enqueueChunk, plannedJobs, refreshJobs, type Job, type JudgeEnv } from './judge';
+export type Row={mode:'full'|'partial';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
+export const runtime=()=>env as Cloudflare.Env & JudgeEnv;
+export function identity(req:Request){const id=req.headers.get('oai-authenticated-user-id');if(id&&req.headers.get('oai-authenticated-user-email'))return id;if(import.meta.env.DEV)return 'preview-owner';throw Object.assign(Error('请先登录后再作答。'),{status:401});}
+export function db(){if(!env.DB)throw Error('数据库未就绪，请稍后再试。');return env.DB;}
+export async function findAttempt(id:string,owner:string){const row=await db().prepare('SELECT * FROM attempts WHERE id=? AND owner=?').bind(id,owner).first<Row>();if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});return row;}
+export function publicAttempt(row:Row):Attempt{const paper=getPaper(row.paper_id)!;const results:Grade[]=row.status==='draft'?[]:JSON.parse(row.results);return {mode:row.mode,parentDraftId:row.parent_id,scope:row.mode==='partial'?JSON.parse(row.scope):undefined,paperMaxScore:paper.questions.reduce((s,q)=>s+q.points,0),id:row.id,paperId:row.paper_id,status:row.status,answers:JSON.parse(row.answers),flags:JSON.parse(row.flags),results,createdAt:row.created_at,updatedAt:row.updated_at,submittedAt:row.submitted_at,error:row.error,score:Math.round(results.reduce((s,r)=>s+r.score,0)*100)/100,maxScore:row.mode==='partial'?scopeScore(paper,JSON.parse(row.scope)):paper.questions.reduce((s,q)=>s+q.points,0),sourceNotes:row.status==='draft'||row.mode==='partial'?undefined:paper.sourceNotes};}
+export async function processAttempt(row:Row){
+ if(row.status!=='judging')return row;
+ const paper=getPaper(row.paper_id)!;const answers=JSON.parse(row.answers);const jobs:Job[]=JSON.parse(row.jobs);let error:string|null=null;
+ try{
+  if(jobs.some(j=>!j.token&&j.verdict==='QUEUED'))await enqueueChunk(paper,answers,jobs,runtime());
+  else await refreshJobs(paper,jobs,runtime());
+ }catch(e){error=e instanceof Error?e.message:'评测服务暂不可用。';}
+ const results=aggregate(paper,answers,jobs,row.mode==='partial'?JSON.parse(row.scope):undefined);
+ const hasPending=jobs.some(j=>['QUEUED','RUNNING'].includes(j.verdict));
+ const systemError=jobs.some(j=>j.verdict==='SYSTEM_ERROR');
+ const status=error||systemError?'error':hasPending?'judging':'completed';
+ const updated=Date.now();await db().prepare('UPDATE attempts SET status=?,jobs=?,results=?,error=?,updated_at=? WHERE id=? AND owner=? AND status=\'judging\'').bind(status,JSON.stringify(jobs),JSON.stringify(results),error||(systemError?'评测服务发生内部错误，可重新评测未完成的测试点。':null),updated,row.id,row.owner).run();
+ return await findAttempt(row.id,row.owner);
+}
+export async function saveSubmit(row:Row,paper:Paper){
+ const jobs=plannedJobs(paper,JSON.parse(row.answers)),results=aggregate(paper,JSON.parse(row.answers),jobs);const now=Date.now();
+ const updated=await db().prepare('UPDATE attempts SET status=?,jobs=?,results=?,submitted_at=?,updated_at=? WHERE id=? AND owner=? AND status=\'draft\'').bind(jobs.length?'judging':'completed',JSON.stringify(jobs),JSON.stringify(results),now,now,row.id,row.owner).run();
+ if(!updated.meta.changes)throw Object.assign(Error('这份试卷已经提交，请刷新查看结果。'),{status:409});
+ return findAttempt(row.id,row.owner);
+}
+
+export async function savePartial(row:Row,paper:Paper,selected?:string[]){
+ if(row.status!=='draft')throw Object.assign(Error('请从草稿提交部分评测。'),{status:409});
+ const allAnswers=JSON.parse(row.answers),scope=answeredScope(paper,allAnswers,selected);
+ if(!Object.keys(scope).length)throw Object.assign(Error('请至少选择一道已作答的题目。'),{status:400});
+ const answers=selectedAnswers(allAnswers,scope),jobs=plannedJobs(paper,answers),results=aggregate(paper,answers,jobs,scope),id=crypto.randomUUID(),now=Date.now();
+ await db().prepare('INSERT INTO attempts (id,owner,paper_id,mode,scope,parent_id,status,answers,flags,results,jobs,created_at,updated_at,submitted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id,row.owner,row.paper_id,'partial',JSON.stringify(scope),row.id,jobs.length?'judging':'completed',JSON.stringify(answers),row.flags,JSON.stringify(results),JSON.stringify(jobs),row.created_at,now,now).run();
+ return findAttempt(id,row.owner);
+}
+
+export function json(value:unknown,status=200){return Response.json(value,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});}
+export function failure(e:unknown){return json({error:e instanceof Error?e.message:'请求失败，请稍后重试。'},(e as {status?:number})?.status||500);}
+export function checkOrigin(req:Request){const origin=req.headers.get('origin');if(origin&&origin!==new URL(req.url).origin)throw Object.assign(Error('不允许跨站写入。'),{status:403});}
+export function validateAnswers(paper:Paper,value:unknown):Record<string,Answer>{
+ if(!value||typeof value!=='object'||Array.isArray(value))throw Object.assign(Error('作答格式错误'),{status:400});
+ const a=value as Record<string,Answer>,out:Record<string,Answer>={};
+ for(const q of paper.questions){const v=a[q.id];if(v===undefined)continue;
+  if(q.type==='blanks'){if(!Array.isArray(v)||v.length!==q.judge!.solutions.length||v.some(x=>typeof x!=='string'||x.length>4096))throw Object.assign(Error('填空作答格式或长度错误。'),{status:400});out[q.id]=v;}
+  else if(q.type==='code'){if(!v||typeof v!=='object'||Array.isArray(v)||typeof v.code!=='string'||new TextEncoder().encode(v.code).length>16384||!['c','cpp'].includes(v.language))throw Object.assign(Error('程序长度不得超过16KB，语言须为C或C++。'),{status:400});out[q.id]=v;}
+  else if(q.type==='multiple'){if(!Array.isArray(v)||v.length>10||v.some(x=>!q.options?.some(o=>o.key===x)))throw Object.assign(Error('选项不合法。'),{status:400});out[q.id]=[...new Set(v)];}
+  else{if(typeof v!=='string'||!(q.type==='boolean'?['T','F','']:['',...(q.options?.map(o=>o.key)||[])]).includes(v))throw Object.assign(Error('选项不合法。'),{status:400});out[q.id]=v;}
+ }
+ return out;
+}

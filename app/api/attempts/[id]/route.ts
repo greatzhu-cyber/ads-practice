@@ -1,0 +1,6 @@
+import { getPaper } from '@/lib/server/catalog';
+import { db,identity,json,failure,checkOrigin,publicAttempt,findAttempt,processAttempt,validateAnswers } from '@/lib/server/store';
+export async function GET(req:Request,{params}:{params:Promise<{id:string}>}){try{const row=await findAttempt((await params).id,identity(req));return json(publicAttempt(new URL(req.url).searchParams.has('refresh')?await processAttempt(row):row));}catch(e){return failure(e)}}
+export async function PATCH(req:Request,{params}:{params:Promise<{id:string}>}){try{checkOrigin(req);const owner=identity(req),row=await findAttempt((await params).id,owner);if(row.status!=='draft')return json({error:'已交卷，不能修改作答。'},409);
+ const body=await req.json() as {answers:unknown,flags:unknown};const p=getPaper(row.paper_id)!;const answers=validateAnswers(p,body.answers);const flags=Array.isArray(body.flags)?body.flags.filter((f):f is string=>typeof f==='string'&&p.questions.some(q=>q.id===f)):[];
+ const result=await db().prepare('UPDATE attempts SET answers=?,flags=?,updated_at=? WHERE id=? AND owner=? AND status=\'draft\'').bind(JSON.stringify(answers),JSON.stringify(flags),Date.now(),row.id,owner).run();if(!result.meta.changes)return json({error:'试卷已提交。'},409);return json(publicAttempt(await findAttempt(row.id,owner)));}catch(e){return failure(e)}}
