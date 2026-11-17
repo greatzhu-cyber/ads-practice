@@ -17,3 +17,65 @@
 
 /* Exam facsimiles and diagram options may be wider than the reading column. */
 .markdown img { max-width: 100%; height: auto; display: block; }
+
+.card-actions, .single-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.card-footer:has(.card-actions) { flex-wrap: wrap; gap: 10px; }
+.card-actions { margin-left: auto; }
+.single-actions { margin-top: 16px; }
+.single-dialog {
+  width: min(880px, calc(100% - 28px));
+  max-height: calc(100dvh - 36px);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--ink);
+  background: white;
+  box-shadow: 0 20px 72px #172d492f;
+}
+.single-dialog::backdrop { background: #172d4977; }
+.single-dialog > header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px;
+  border-bottom: 2px solid var(--blue);
+  background: white;
+}
+.single-dialog h2 { font-size: 18px; color: var(--blue-dark); }
+.single-dialog-content { padding: 18px 20px; }
+.single-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 16px;
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  border-radius: 7px;
+  background: var(--surface);
+}
+.single-summary dt { color: #62748a; font-size: 12px; margin-bottom: 5px; }
+.single-summary dd { margin: 0; overflow-wrap: anywhere; }
+.single-cases-title { font-size: 14px; margin: 0 0 10px; }
+.single-dialog .case-head, .single-dialog .case-row { font-size: 12px; color: #52647d; }
+.submitted-code summary { cursor: pointer; color: var(--blue-dark); }
+.submitted-code pre {
+  margin-bottom: 0;
+  padding: 14px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--surface);
+  font: 13px/1.6 Consolas, monospace;
+}
+@media (max-width: 570px) {
+  .single-dialog-content { padding: 14px 12px; }
+  .single-dialog .case-head, .single-dialog .case-row { font-size: 10px; }
+}

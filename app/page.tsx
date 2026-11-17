@@ -5,6 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import { canDownloadCase } from '@/lib/cases';
 import type { Answer, Attempt, Grade, Paper, PaperSummary, Question, QuestionType, Session } from '@/lib/types';
 
 const typeNames:Record<QuestionType,string>={boolean:'判断题',single:'单选题',multiple:'多选题',blanks:'程序填空',code:'函数编程'};
@@ -24,17 +25,20 @@ export default function App(){
  const [engineReady,setEngineReady]=useState<boolean|null>(null),[catalog,setCatalog]=useState<PaperSummary[]>([]),[history,setHistory]=useState<Attempt[]>([]),[paper,setPaper]=useState<Paper|null>(null),[attempt,setAttempt]=useState<Attempt|null>(null);
  const [answers,setAnswers]=useState<Record<string,Answer>>({}),[flags,setFlags]=useState<string[]>([]),[active,setActive]=useState(0),[section,setSection]=useState('sets'),[report,setReport]=useState(false),[wrongOnly,setWrongOnly]=useState(false);
  const [loading,setLoading]=useState(true),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[saveStatus,setSaveStatus]=useState('已保存'),[font,setFont]=useState(18),[settings,setSettings]=useState(false),[confirm,setConfirm]=useState(false),[collapsed,setCollapsed]=useState(false),[query,setQuery]=useState(''),[elapsed,setElapsed]=useState(0),[showAudit,setShowAudit]=useState(false),[submitMode,setSubmitMode]=useState<'full'|'partial'>('full'),[selectedQuestions,setSelectedQuestions]=useState<string[]>([]);
+ const [single,setSingle]=useState<Attempt|null>(null),[singleOpen,setSingleOpen]=useState(false),[singleBusy,setSingleBusy]=useState(false);
  const dirty=useRef(false),saveQueue=useRef<Promise<unknown>>(Promise.resolve()),scroller=useRef<HTMLDivElement>(null);
  const isDraft=attempt?.status==='draft',isBrowsing=!!paper&&!attempt,question=paper?.questions[active],isSubmitted=!!attempt&&!isDraft;
  async function reloadHistory(){if(!session?.authenticated){setHistory([]);return [];}const h=await api<Attempt[]>('/api/attempts');setHistory(h);return h;}
- async function loadAttempt(a:Attempt){setLoading(true);try{if(a.isSummary)a=await api<Attempt>('/api/attempts/'+a.id);const p=await api<Paper>('/api/papers/'+a.paperId+'?attempt='+encodeURIComponent(a.id));setPaper(p);setAttempt(a);setAnswers(a.answers);setFlags(a.flags);dirty.current=false;setActive(0);setReport(a.status!=='draft');setSection('sets');setWrongOnly(false);setShowAudit(false);setSaveStatus('已保存');window.history.replaceState(null,'','?attempt='+a.id);}catch(e){setNotice((e as Error).message)}finally{setLoading(false)}}
+ async function loadAttempt(a:Attempt){setLoading(true);try{if(a.isSummary)a=await api<Attempt>('/api/attempts/'+a.id);if(a.mode==='single'&&a.parentDraftId){await loadAttempt(await api<Attempt>('/api/attempts/'+a.parentDraftId));setSingle(a);setSingleOpen(true);return;}const p=await api<Paper>('/api/papers/'+a.paperId+'?attempt='+encodeURIComponent(a.id));setPaper(p);setAttempt(a);setAnswers(a.answers);setFlags(a.flags);dirty.current=false;setActive(0);setReport(a.status!=='draft');setSection('sets');setWrongOnly(false);setShowAudit(false);setSaveStatus('已保存');window.history.replaceState(null,'','?attempt='+a.id);}catch(e){setNotice((e as Error).message)}finally{setLoading(false)}}
  useEffect(()=>{setFont(Number(localStorage.getItem('ads-font'))||18);(async()=>{try{
   const [c,user]=await Promise.all([api<PaperSummary[]>('/api/papers'),api<Session>('/api/session?return_to='+encodeURIComponent(location.pathname+location.search))]);setCatalog(c);setSession(user);
   api<{available:boolean}>('/api/health').then(h=>setEngineReady(h.available)).catch(()=>setEngineReady(false));
-  const params=new URLSearchParams(location.search),id=params.get('attempt'),paperId=params.get('paper');
-  if(user.authenticated){const h=await api<Attempt[]>('/api/attempts');setHistory(h);
-   if(id)await loadAttempt(await api<Attempt>('/api/attempts/'+encodeURIComponent(id)));
-   else if(paperId&&c.some(p=>p.id===paperId))await loadAttempt(await api<Attempt>('/api/attempts',{method:'POST',body:JSON.stringify({paperId})}));
+  const params=new URLSearchParams(location.search),id=params.get('attempt'),paperId=params.get('paper'),startId=params.get('start');
+  if(user.authenticated)setHistory(await api<Attempt[]>('/api/attempts'));
+  if(user.authenticated&&id)await loadAttempt(await api<Attempt>('/api/attempts/'+encodeURIComponent(id)));
+  else if(user.authenticated&&startId&&c.some(p=>p.id===startId)){
+   await loadAttempt(await api<Attempt>('/api/attempts',{method:'POST',body:JSON.stringify({paperId:startId})}));
+   setHistory(await api<Attempt[]>('/api/attempts'));
   }else if(paperId&&c.some(p=>p.id===paperId))setPaper(await api<Paper>('/api/papers/'+encodeURIComponent(paperId)));
  }catch(e){setNotice((e as Error).message)}finally{setLoading(false)}})()},[]);
  useEffect(()=>{if(!notice)return;const t=setTimeout(()=>setNotice(''),6500);return()=>clearTimeout(t)},[notice]);
@@ -42,11 +46,63 @@ export default function App(){
  useEffect(()=>{if(attempt?.status!=='judging')return;let disposed=false,t:ReturnType<typeof setTimeout>;
   const poll=async()=>{try{const a=await api<Attempt>('/api/attempts/'+attempt.id+'?refresh=1');if(disposed)return;setAttempt(a);if(a.status!=='judging'){await reloadHistory();return;}}catch(e){if(!disposed)setNotice((e as Error).message)}if(!disposed)t=setTimeout(poll,2500)};t=setTimeout(poll,300);return()=>{disposed=true;clearTimeout(t)};
  },[attempt?.id,attempt?.status]);
+ useEffect(()=>{
+  if(single?.status!=='judging')return;
+  let disposed=false,timer:ReturnType<typeof setTimeout>;
+  const poll=async()=>{
+   try{
+    const next=await api<Attempt>('/api/attempts/'+single.id+'?refresh=1');
+    if(disposed)return;
+    setSingle(next);
+    if(next.status!=='judging')return;
+   }catch(error){if(!disposed)setNotice((error as Error).message);}
+   if(!disposed)timer=setTimeout(poll,2500);
+  };
+  timer=setTimeout(poll,300);
+  return ()=>{disposed=true;clearTimeout(timer);};
+ },[single?.id,single?.status]);
+ async function openSingle(q:Question,submitCode:boolean){
+  if(!isDraft||!attempt||singleBusy)return;
+  setSingleBusy(true);
+  try{
+   const route='/api/attempts/'+attempt.id+'/questions/'+encodeURIComponent(q.id);
+   const next=await api<Attempt|null>(route,submitCode?{method:'POST',body:JSON.stringify(answers[q.id])}:{});
+   if(!next){setNotice('本题还没有单独提交记录。');return;}
+   setSingle(next);
+   setSingleOpen(true);
+  }catch(error){setNotice((error as Error).message);}
+  finally{setSingleBusy(false);}
+ }
+ async function retrySingle(){
+  if(!single||singleBusy)return;
+  setSingleBusy(true);
+  try{setSingle(await api<Attempt>('/api/attempts/'+single.id+'/retry',{method:'POST'}));}
+  catch(error){setNotice((error as Error).message);}
+  finally{setSingleBusy(false);}
+ }
  function enqueueSave(snapshot:Record<string,Answer>,marks:string[]){if(!attempt||attempt.status!=='draft')return Promise.resolve();const id=attempt.id;setSaveStatus('保存中');const task=saveQueue.current.catch(()=>{}).then(()=>api<Attempt>('/api/attempts/'+id,{method:'PATCH',body:JSON.stringify({answers:snapshot,flags:marks})}));saveQueue.current=task;task.then(()=>setSaveStatus('已保存')).catch(e=>{setSaveStatus('保存失败');setNotice((e as Error).message)});return task;}
  useEffect(()=>{if(!isDraft||!dirty.current)return;setSaveStatus('待保存');const t=setTimeout(()=>{enqueueSave(answers,flags);},700);return()=>clearTimeout(t)},[answers,flags]);
  function update(q:Question,a:Answer){if(!isDraft)return;dirty.current=true;setAnswers(v=>({...v,[q.id]:a}));}
  function toggleFlag(id:string){if(!isDraft)return;dirty.current=true;setFlags(f=>f.includes(id)?f.filter(x=>x!==id):[...f,id]);}
- async function openPaper(id:string){if(!session?.authenticated){setBusy(true);try{setPaper(await api<Paper>('/api/papers/'+id));setAttempt(null);setAnswers({});setFlags([]);setActive(0);setReport(false);setWrongOnly(false);setShowAudit(false);dirty.current=false;window.history.replaceState(null,'','?paper='+encodeURIComponent(id));}catch(e){setNotice((e as Error).message)}finally{setBusy(false)}return;}setBusy(true);try{const a=await api<Attempt>('/api/attempts',{method:'POST',body:JSON.stringify({paperId:id})});await loadAttempt(a);await reloadHistory();}catch(e){setNotice((e as Error).message)}finally{setBusy(false)}}
+ async function previewPaper(id:string){
+  setBusy(true);
+  try{
+   setPaper(await api<Paper>('/api/papers/'+encodeURIComponent(id)));
+   setAttempt(null);setAnswers({});setFlags([]);setActive(0);setReport(false);
+   setWrongOnly(false);setShowAudit(false);dirty.current=false;
+   window.history.replaceState(null,'','?paper='+encodeURIComponent(id));
+  }catch(error){setNotice((error as Error).message);}
+  finally{setBusy(false);}
+ }
+ async function openPaper(id:string){
+  if(!session?.authenticated){await previewPaper(id);return;}
+  setBusy(true);
+  try{
+   const a=await api<Attempt>('/api/attempts',{method:'POST',body:JSON.stringify({paperId:id})});
+   await loadAttempt(a);await reloadHistory();
+  }catch(error){setNotice((error as Error).message);}
+  finally{setBusy(false);}
+ }
  async function goHome(next='sets'){if(isDraft&&dirty.current){try{await enqueueSave(answers,flags);dirty.current=false;}catch{return}}setPaper(null);setAttempt(null);setSection(next);setReport(false);window.history.replaceState(null,'','/');await reloadHistory().catch(()=>{});}
  async function submit(){if(!attempt)return;setBusy(true);try{await enqueueSave(answers,flags);dirty.current=false;const a=await api<Attempt>('/api/attempts/'+attempt.id+(submitMode==='partial'?'/partial':'/submit'),{method:'POST',body:submitMode==='partial'?JSON.stringify({questionIds:selectedQuestions}):undefined});setAttempt(a);if(submitMode==='partial'){setAnswers(a.answers);window.history.replaceState(null,'','?attempt='+a.id);}setConfirm(false);setReport(true);await reloadHistory();}catch(e){setNotice((e as Error).message)}finally{setBusy(false)}}
  async function retry(){if(!attempt)return;setBusy(true);try{setAttempt(await api<Attempt>('/api/attempts/'+attempt.id+'/retry',{method:'POST'}))}catch(e){setNotice((e as Error).message)}finally{setBusy(false)}}
@@ -57,6 +113,7 @@ export default function App(){
  const partial=attempt?.mode==='partial',partialMax=paper?.questions.filter(q=>selectedQuestions.includes(q.id)&&hasWork(q,answers[q.id])).reduce((s,q)=>s+(q.type==='blanks'?(answers[q.id] as string[]).reduce((n,v,i)=>n+(v.trim()?(q.program?.blankPoints[i]||0):0),0):q.points),0)||0;
  const activeCatalog=catalog.find(c=>c.id===paper?.id),finished=history.filter(a=>a.status!=='draft');
  const totalWrong=history.filter(a=>a.status==='completed').flatMap(a=>a.results.filter(r=>r.verdict!=='AC'&&r.verdict!=='EXCLUDED')).length;
+ const singleQuestion=single?.paperId===paper?.id?paper?.questions.find(q=>q.id===single?.results[0]?.questionId):undefined;
  const timeText=`${String(Math.floor(elapsed/3600)).padStart(2,'0')}:${String(Math.floor(elapsed/60)%60).padStart(2,'0')}:${String(elapsed%60).padStart(2,'0')}`;
  const wrongItems=history.filter(a=>a.status==='completed').flatMap(a=>a.results.filter(g=>g.verdict!=='AC'&&g.verdict!=='EXCLUDED').map(g=>({a,g})));
 
@@ -65,7 +122,7 @@ export default function App(){
    <button className="brand" onClick={()=>goHome()} aria-label="返回题集"><span className="brand-symbol"><BookOpen size={22}/></span><span>ADS<span className="brand-divider"/>练习室</span></button>
    {paper?<div className="breadcrumb"><span>题目集</span><ChevronRight size={14}/><strong>{paper.title}</strong></div>:<div className="header-subtitle">高级数据结构与算法分析</div>}
    <div className="header-actions">{engineReady!==null&&<span className={'oj-status '+(engineReady?'online':'')}>{engineReady?'OJ 已连接':'OJ 待连接'}</span>}
-    {paper&&<span className={'session-badge '+(isDraft?'':'done')}>{isBrowsing?'题目浏览':isDraft?'答题中':attempt?.status==='judging'?'评测中':'已交卷'}</span>}
+    {paper&&<span className={'session-badge '+(isDraft?'':'done')}>{isBrowsing?'考前浏览':isDraft?'答题中':attempt?.status==='judging'?'评测中':'已交卷'}</span>}
     <button className="icon-button" aria-label="阅读设置" onClick={()=>setSettings(!settings)}><Settings2 size={20}/></button>
     {session?.authenticated?<div className="account-chip"><span className="avatar" title={session.displayName||''}>{session.initials}</span><a href={session.signOutUrl||'/signout-with-chatgpt?return_to=%2F'} target="_top" className="account-signout">退出</a></div>:session&&<a className="primary small" href={session.signInUrl} target="_top">使用 ChatGPT 登录</a>}
    </div>
@@ -87,30 +144,30 @@ export default function App(){
      <div className="paper-metrics"><span><ListChecks size={15}/>{p.total} 道题</span><span><Clock3 size={15}/>{p.durationMinutes} 分钟</span><span>{fmt(p.points)} 分</span></div>
      <div className="topic-tags">{p.topics.slice(0,3).map(t=><span key={t}>{t}</span>)}</div>
      <div className="card-note">{p.excluded?<><AlertCircle size={14}/>{p.excluded} 道原卷问题题保留阅读、不计分</>:<><ShieldCheck size={14}/>答案已逐题核验 · 含独立程序评测</>}</div>
-     <div className="card-footer"><span>{!session?.authenticated?'登录后保存个人作答':draft?'有进行中的草稿':previous?`最近得分 ${fmt(previous.score)} / ${p.points}`:'还未开始，随时可以出发'}</span><button className="primary small" disabled={busy} onClick={()=>openPaper(p.id)}>{!session?.authenticated?'浏览题目':draft?'继续答题':'开始答题'}<ArrowRight size={15}/></button></div>
+     <div className="card-footer"><span>{!session?.authenticated?'登录后保存个人作答':draft?'有进行中的草稿':previous?`最近得分 ${fmt(previous.score)} / ${previous.maxScore}`:'还未开始，随时可以出发'}</span><div className="card-actions"><button className="outline small" disabled={busy} onClick={()=>previewPaper(p.id)}>浏览试卷</button>{session?.authenticated&&<button className="primary small" disabled={busy} onClick={()=>openPaper(p.id)}>{draft?'继续答题':'开始答题'}<ArrowRight size={15}/></button>}</div></div>
     </article>})}</div>
     <div className="practice-note"><span className="note-icon"><Code2 size={23}/></span><div><strong>交卷，一次完成全部批改</strong><p>客观题自动判分；编程题按难度加权给分；程序填空逐空独立评测，每空全通过才得分。每次运行都有时间与内存限制。</p></div></div>
    </>:section==='history'?<section className="history-panel"><div className="section-heading"><h2>作答记录 <span>{history.length}</span></h2></div>{!session?.authenticated?<SignInPrompt href={session?.signInUrl||'/signin-with-chatgpt?return_to=%2F'}/>:!history.length?<Empty text="还没有作答记录，先选一份题集开始。"/>:<div className="record-table"><div className="record-head"><span>题目集</span><span>开始时间</span><span>状态</span><span>得分</span><span/></div>{history.map(a=><button key={a.id} className="record-row" onClick={()=>loadAttempt(a)}><strong>{(a.paperTitle||catalog.find(p=>p.id===a.paperId)?.title||a.paperId)}</strong><span>{date(a.createdAt)}</span><span className={'record-status '+a.status}>{({draft:'答题中',completed:'已完成',judging:'评测中',error:'评测待重试'} as Record<string,string>)[a.status]}</span><span>{a.status==='draft'?'—':fmt(a.score)+' / '+a.maxScore}</span><ChevronRight size={16}/></button>)}</div>}</section>:<section className="history-panel"><div className="section-heading"><h2>错题回顾 <span>{wrongItems.length}</span></h2></div>{!session?.authenticated?<SignInPrompt href={session?.signInUrl||'/signin-with-chatgpt?return_to=%2F'}/>:!wrongItems.length?<Empty text="完成一份试卷后，答错或未作答的题目会出现在这里。"/>:wrongItems.map(({a,g},i)=><button key={a.id+g.questionId} className="wrong-row" onClick={async()=>{await loadAttempt(a);const p=await api<Paper>('/api/papers/'+a.paperId+'?attempt='+encodeURIComponent(a.id));setActive(p.questions.findIndex(q=>q.id===g.questionId));setReport(false)}}><span className="wrong-number">{String(i+1).padStart(2,'0')}</span><div><strong>{(a.paperTitle||catalog.find(p=>p.id===a.paperId)?.title||a.paperId)}</strong><p>题号 {g.questionId.split('-').slice(-2).join('-')} · {date(a.submittedAt||a.createdAt)}</p></div><Verdict value={g.verdict}/><ChevronRight size={17}/></button>)}</section>}
    <footer className="dashboard-footer">ADS 练习室 <span>让每一道题，都有清楚的来路。</span></footer>
   </main>:<div className={'workspace '+(collapsed?'sidebar-collapsed':'')}>
    <aside className="question-sidebar">
-    <div className="sidebar-heading"><strong>题目总览</strong><span>作答 / 题数</span></div>
-    <div className="type-list">{order.filter(t=>paper.questions.some(q=>q.type===t)).map(t=>{const qs=paper.questions.filter(q=>q.type===t);return <button key={t} className={question?.type===t&&!report?'type-item active':'type-item'} onClick={()=>jump(paper.questions.findIndex(q=>q.type===t))}><span className="type-letter">{typeLetters[t]}.</span><strong>{typeNames[t]}</strong><span>{qs.filter(q=>answered(q,answers[q.id])).length} / {qs.length}</span></button>})}</div>
+    <div className="sidebar-heading"><strong>题目总览</strong><span>{isBrowsing?'题数':'作答 / 题数'}</span></div>
+    <div className="type-list">{order.filter(t=>paper.questions.some(q=>q.type===t)).map(t=>{const qs=paper.questions.filter(q=>q.type===t);return <button key={t} className={question?.type===t&&!report?'type-item active':'type-item'} onClick={()=>jump(paper.questions.findIndex(q=>q.type===t))}><span className="type-letter">{typeLetters[t]}.</span><strong>{typeNames[t]}</strong><span>{isBrowsing?qs.length:qs.filter(q=>answered(q,answers[q.id])).length+' / '+qs.length}</span></button>})}</div>
     <div className="sidebar-grid-header"><strong>答题卡</strong><button className="plain tiny" onClick={()=>setWrongOnly(!wrongOnly)}>{isSubmitted?(wrongOnly?'显示全部':'只看错题'):isBrowsing?'浏览模式':'自动保存'}</button></div>
     {order.filter(t=>paper.questions.some(q=>q.type===t)).map(t=><div className="question-group" key={t}><div className="group-label">{typeNames[t]}</div><div className="number-grid">{paper.questions.map((q,i)=>({q,i})).filter(({q})=>q.type===t).filter(({q})=>!wrongOnly||!isSubmitted||!!attempt?.results.find(r=>r.questionId===q.id&&r.verdict!=='AC'&&r.verdict!=='EXCLUDED')).map(({q,i})=>{const g=attempt?.results.find(r=>r.questionId===q.id);return <button key={q.id} title={q.title} aria-label={'题目 '+q.number} onClick={()=>jump(i)} className={'number-tile '+(i===active&&!report?'current ':'')+(q.excluded?'excluded ':isSubmitted?(g?(g.verdict==='AC'?'correct ':g.verdict==='JUDGING'?'':'incorrect '):''):answered(q,answers[q.id])?'answered ':'')}>{q.number.split('-').at(-1)}{flags.includes(q.id)&&<i/>}</button>})}</div></div>)}
-    <div className="tile-legend"><span><i className="lg-answered"/>已作答</span><span><i/>未作答</span><span><i className="lg-flag"/>标记</span></div>
-    <div className="sidebar-bottom"><div><span>整体进度</span><strong>{completed} / {gradable}</strong></div><div className="progress"><i style={{width:(completed/Math.max(gradable,1)*100)+'%'}}/></div><p>建议用时 {paper.durationMinutes} 分钟</p></div>
+    {!isBrowsing&&<><div className="tile-legend"><span><i className="lg-answered"/>已作答</span><span><i/>未作答</span><span><i className="lg-flag"/>标记</span></div>
+    <div className="sidebar-bottom"><div><span>整体进度</span><strong>{completed} / {gradable}</strong></div><div className="progress"><i style={{width:(completed/Math.max(gradable,1)*100)+'%'}}/></div><p>建议用时 {paper.durationMinutes} 分钟</p></div></>}
    </aside>
    <main className="exam-main">
-    <div className="exam-toolbar"><div className="toolbar-left"><button className="icon-button" aria-label={collapsed?'展开答题卡':'收起答题卡'} onClick={()=>setCollapsed(!collapsed)}>{collapsed?<PanelLeftOpen size={19}/>:<PanelLeftClose size={19}/>}</button><span>{isBrowsing?<span className="muted">公开题目 · 个人作答需登录</span>:isDraft?<><Clock3 size={16}/><span className="timer">{timeText}</span></>:<button className={'plain '+(report?'blue':'')} onClick={()=>setReport(true)}><ListChecks size={17}/>答题报告</button>}</span></div><div className="toolbar-right">{isBrowsing?<><button className="outline" onClick={()=>goHome()}>返回题集</button><a className="primary" target="_top" href={'/signin-with-chatgpt?return_to='+encodeURIComponent('/?paper='+encodeURIComponent(paper.id))}>登录后答题<ArrowRight size={15}/></a></>:isDraft?<><span className={'save-indicator '+(saveStatus==='保存失败'?'failed':'')}><Check size={14}/>{saveStatus}</span><button className="outline partial-submit-button" onClick={()=>{setSubmitMode('partial');setSelectedQuestions(paper.questions.filter(q=>hasWork(q,answers[q.id])).map(q=>q.id));setConfirm(true)}} disabled={busy}><ListChecks size={16}/>部分评测</button><button className="primary" onClick={()=>{setSubmitMode('full');setConfirm(true)}} disabled={busy}><Send size={16}/>提交整份试卷</button></>:<><span className="muted">{attempt?.submittedAt&&date(attempt.submittedAt)} 提交</span><a className="outline report-export" aria-label="导出完整报告（Markdown .md）" title="导出完整报告（Markdown .md）" href={"/api/attempts/"+attempt!.id+"/report"} download><Download size={16}/><span>导出报告 .md</span></a><button className="outline" onClick={()=>{setConfirm(false);goHome()}}>返回题集</button>{partial&&<button className="primary" disabled={busy} onClick={()=>openPaper(paper.id)}>继续答题<ArrowRight size={15}/></button>}</>}</div></div>
-    {isBrowsing&&<div className="browse-banner"><ShieldCheck size={16}/><span>登录后开始练习，草稿、成绩和错题仅自己可见。</span></div>}{isDraft&&engineReady===false&&<div className="engine-banner"><AlertCircle size={16}/><span>程序评测服务尚未连接。客观题可正常评测，程序作答会保存，服务连接后可重试。</span></div>}{attempt?.status==='judging'&&<div className="judge-banner"><Loader2 size={17} className="spin"/><span>客观题已批改，程序正在独立评测。你可以继续查看解析。</span><strong>{attempt.results.flatMap(r=>r.cases||[]).filter(c=>!['QUEUED','RUNNING'].includes(c.verdict)).length} / {attempt.results.flatMap(r=>r.cases||[]).length} 测试点</strong></div>}
+    <div className="exam-toolbar"><div className="toolbar-left"><button className="icon-button" aria-label={collapsed?'展开答题卡':'收起答题卡'} onClick={()=>setCollapsed(!collapsed)}>{collapsed?<PanelLeftOpen size={19}/>:<PanelLeftClose size={19}/>}</button><span>{isBrowsing?<span className="muted">只读预览 · 不计时</span>:isDraft?<><Clock3 size={16}/><span className="timer">{timeText}</span></>:<button className={'plain '+(report?'blue':'')} onClick={()=>setReport(true)}><ListChecks size={17}/>答题报告</button>}</span></div><div className="toolbar-right">{isBrowsing?<><button className="outline" onClick={()=>goHome()}>返回题集</button>{session?.authenticated?<button className="primary" disabled={busy} onClick={()=>openPaper(paper.id)}>{history.some(a=>a.paperId===paper.id&&a.status==='draft')?'继续答题':'开始答题'}<ArrowRight size={15}/></button>:<a className="primary" target="_top" href={'/signin-with-chatgpt?return_to='+encodeURIComponent('/?start='+encodeURIComponent(paper.id))}>登录后答题<ArrowRight size={15}/></a>}</>:isDraft?<><span className={'save-indicator '+(saveStatus==='保存失败'?'failed':'')}><Check size={14}/>{saveStatus}</span><button className="outline partial-submit-button" onClick={()=>{setSubmitMode('partial');setSelectedQuestions(paper.questions.filter(q=>hasWork(q,answers[q.id])).map(q=>q.id));setConfirm(true)}} disabled={busy}><ListChecks size={16}/>部分评测</button><button className="primary" onClick={()=>{setSubmitMode('full');setConfirm(true)}} disabled={busy}><Send size={16}/>提交整份试卷</button></>:<><span className="muted">{attempt?.submittedAt&&date(attempt.submittedAt)} 提交</span><a className="outline report-export" aria-label="导出完整报告（Markdown .md）" title="导出完整报告（Markdown .md）" href={"/api/attempts/"+attempt!.id+"/report"} download><Download size={16}/><span>导出报告 .md</span></a><button className="outline" onClick={()=>{setConfirm(false);goHome()}}>返回题集</button>{partial&&<button className="primary" disabled={busy} onClick={()=>openPaper(paper.id)}>继续答题<ArrowRight size={15}/></button>}</>}</div></div>
+    {isBrowsing&&<div className="browse-banner"><ShieldCheck size={16}/><span>本页可查看题干、选项和代码骨架。点「开始答题」后才进入作答。</span></div>}{isDraft&&engineReady===false&&<div className="engine-banner"><AlertCircle size={16}/><span>程序评测服务尚未连接。客观题可正常评测，程序作答会保存，服务连接后可重试。</span></div>}{attempt?.status==='judging'&&<div className="judge-banner"><Loader2 size={17} className="spin"/><span>客观题已批改，程序正在独立评测。你可以继续查看解析。</span><strong>{attempt.results.flatMap(r=>r.cases||[]).filter(c=>!['QUEUED','RUNNING'].includes(c.verdict)).length} / {attempt.results.flatMap(r=>r.cases||[]).length} 测试点</strong></div>}
     {attempt?.error&&<div className="error-banner"><AlertCircle size={18}/><span>{attempt.error} 已保存客观题得分和已完成测试点；总分尚未最终确定。</span><button className="outline small" disabled={busy} onClick={retry}><RotateCcw size={14}/>重试评测</button></div>}
     <div className="question-scroll" ref={scroller}>
     {report?<div className="report-page"><div className="report-heading"><div><div className="eyebrow">PRACTICE REPORT</div><h1>{partial?'部分评测报告':'这一次，学到了什么？'}</h1><p>{paper.title}{partial?' · 仅评测已选作答':''} · {attempt?.status==='completed'?'批改完成':'已提交，评测进行中'}</p></div><div className="score-circle"><strong>{fmt(attempt?.score||0)}</strong><span>/ {attempt?.maxScore} 分{attempt?.status!=='completed'?' · 暂计':''}</span></div></div><div className="report-stats"><div><span>答对题数</span><strong>{attempt?.results.filter(r=>r.verdict==='AC').length}<small> / {gradedTotal}</small></strong></div><div><span>作答用时</span><strong>{Math.floor(elapsed/60)}<small> 分 {elapsed%60} 秒</small></strong></div><div><span>程序得分</span><strong>{fmt(attempt?.results.filter(r=>paper.questions.find(q=>q.id===r.questionId)?.program).reduce((s,r)=>s+r.score,0)||0)}<small> / {attempt?.results.filter(r=>paper.questions.find(q=>q.id===r.questionId)?.program).reduce((s,r)=>s+r.maxScore,0)||0}</small></strong></div></div>
      <div className="section-heading"><h2>逐题回顾</h2><button className="outline small" onClick={()=>setWrongOnly(!wrongOnly)}>{wrongOnly?'查看全部':'只看错题'}</button></div><div className="result-list">{paper.questions.map((q,i)=>({q,i,g:attempt?.results.find(r=>r.questionId===q.id)})).filter(({g})=>!wrongOnly||!!g&&g.verdict!=='AC'&&g.verdict!=='EXCLUDED').map(({q,i,g})=><button className="result-row" key={q.id} onClick={()=>jump(i)}><span className="result-question-number">{q.number}</span><div><strong>{q.title}</strong><span>{typeNames[q.type]}{q.program?' · '+q.program.testCount+' 个独立测试点'+(q.program.blanks?' / 空':''):''}</span></div><Verdict value={g?.verdict||(partial?'NOT_SUBMITTED':'UNANSWERED')}/><span className="row-score">{g?<>{fmt(g.score)}<small> / {g.maxScore}</small></>:'—'}</span><ChevronRight size={17}/></button>)}</div>
      {!partial&&<button className="audit-toggle" onClick={()=>setShowAudit(!showAudit)}><ShieldCheck size={17}/>原卷核验与评分说明<ChevronRight className={showAudit?'rotate':''} size={16}/></button>}{showAudit&&<div className="audit-notes">{attempt?.sourceNotes?.map((n,i)=><Markdown key={i}>{n}</Markdown>)}</div>}
     </div>:question&&<article className="question-content" key={question.id}>
-     <div className="question-heading"><div><span className="q-number">{question.number}</span><span className="type-chip">{typeNames[question.type]}</span><span className="points-chip">{question.points?fmt(question.points)+' 分':'不计分'}</span>{question.type==='multiple'&&<span className="muted">多选题 · 漏选、错选不得分</span>}</div><button className={'flag-button '+(flags.includes(question.id)?'flagged':'')} disabled={!isDraft} onClick={()=>toggleFlag(question.id)}><Flag size={17}/>{flags.includes(question.id)?'已标记':'标记此题'}</button></div>
+     <div className="question-heading"><div><span className="q-number">{question.number}</span><span className="type-chip">{typeNames[question.type]}</span><span className="points-chip">{question.points?fmt(question.points)+' 分':'不计分'}</span>{question.type==='multiple'&&<span className="muted">多选题 · 漏选、错选不得分</span>}</div>{!isBrowsing&&<button className={'flag-button '+(flags.includes(question.id)?'flagged':'')} disabled={!isDraft} onClick={()=>toggleFlag(question.id)}><Flag size={17}/>{flags.includes(question.id)?'已标记':'标记此题'}</button>}</div>
      <h2 className="question-title">{question.title}</h2>{question.source&&<p className="question-source">来源：{question.source}</p>}
      {question.program&&<div className="limit-row"><span><Clock3 size={14}/>{question.program.timeMs} ms / 测试点</span><span>{question.program.memoryMb} MB / 测试点</span><span>{question.program.testCount} 个独立测试点{question.program.blanks?' / 空':''}</span><span>C11{question.type==='code'?' / C++17':''}</span></div>}
      {question.publicNote&&<div className={'public-note '+(question.excluded?'excluded-note':'')}><AlertCircle size={16}/>{question.publicNote}</div>}
@@ -121,15 +178,21 @@ export default function App(){
      {question.figures?.map((f,i)=><figure className="question-figure" key={f}><img src={f} alt={'Original diagram '+(i+1)}/></figure>)}
      {question.type==='blanks'&&(question.displayCode||question.program?.starter)&&<div className="code-display"><Markdown>{'```c\n'+(question.displayCode||question.program?.starter)+'\n```'}</Markdown></div>}
      {(question.type==='boolean'||question.type==='single'||question.type==='multiple')&&<fieldset className="options" disabled={!isDraft||question.excluded}><legend className="sr-only">选择答案</legend>{(question.type==='boolean'?[{key:'T',text:'True'},{key:'F',text:'False'}]:question.options||[]).map(o=>{const selected=Array.isArray(answers[question.id])?(answers[question.id] as string[]).includes(o.key):answers[question.id]===o.key;const correct=isSubmitted&&(Array.isArray(grade?.answer)?grade?.answer.includes(o.key):grade?.answer===o.key);return <label key={o.key} className={'option '+(selected?'chosen ':'')+(isSubmitted?(correct?'right-answer ':selected?'wrong-answer ':''):'')}><input type={question.type==='multiple'?'checkbox':'radio'} name={question.id} value={o.key} checked={selected} onChange={()=>{if(question.type==='multiple'){const old=Array.isArray(answers[question.id])?answers[question.id] as string[]:[];update(question,old.includes(o.key)?old.filter(x=>x!==o.key):[...old,o.key])}else update(question,o.key)}}/><span className="option-letter">{o.key}.</span><Markdown>{o.text}</Markdown>{isSubmitted&&correct&&<CheckCircle2 size={18} className="option-correct-icon"/>}</label>})}</fieldset>}
-     {question.type==='blanks'&&!question.excluded&&<div className="blank-answer-area"><div className="answer-section-label"><Code2 size={18}/><strong>填写代码</strong><span>每空独立替换标准程序；本空全部测试通过才得满分，否则为 0 分</span></div>{Array.from({length:question.program?.blanks||0},(_,i)=><label className="blank-field" key={i}><div><strong>空 {i+1}</strong><span>{fmt(question.program?.blankPoints[i]||0)} 分</span>{isSubmitted&&(!partial||grade?.cases?.some(c=>c.blank===i))&&<span>{fmt(grade?.blankResults?.find(b=>b.blank===i)?.score??grade?.cases?.filter(c=>c.blank===i).reduce((s,c)=>s+c.points,0)??0)} 分已得</span>}</div><textarea aria-label={'空 '+(i+1)} readOnly={!isDraft} spellCheck={false} placeholder="在此输入本空代码" rows={2} value={Array.isArray(answers[question.id])?(answers[question.id] as string[])[i]||'':''} onChange={e=>{const next=Array.from({length:question.program!.blanks},(_,j)=>Array.isArray(answers[question.id])?(answers[question.id] as string[])[j]||'':'');next[i]=e.target.value;update(question,next)}}/></label>)}</div>}
-     {question.type==='code'&&!question.excluded&&<div className="code-editor"><div className="editor-top"><span><Code2 size={17}/>函数代码</span><label>语言<select aria-label="编程语言" disabled={!isDraft} value={((answers[question.id] as {language?:string})?.language)||'c'} onChange={e=>{const a=answers[question.id] as {code?:string};update(question,{code:a?.code||question.program?.starter||'',language:e.target.value as 'c'|'cpp'})}}><option value="c">C · GCC 9.2 / C11</option><option value="cpp">C++ · GCC 9.2 / C++17</option></select></label></div><textarea aria-label="函数代码" spellCheck={false} readOnly={!isDraft} value={(answers[question.id] as {code?:string})?.code??question.program?.starter??''} onChange={e=>update(question,{code:e.target.value,language:((answers[question.id] as {language?:'c'|'cpp'})?.language)||'c'})} onKeyDown={e=>{if(e.key==='Tab'&&isDraft){e.preventDefault();const t=e.currentTarget,p=t.selectionStart;const text=t.value.slice(0,p)+'    '+t.value.slice(t.selectionEnd);update(question,{code:text,language:((answers[question.id] as {language?:'c'|'cpp'})?.language)||'c'});requestAnimationFrame(()=>{t.selectionStart=t.selectionEnd=p+4})}}}/><div className="editor-footer"><span>仅提交所需函数，无需 main</span><span>{new TextEncoder().encode((answers[question.id] as {code?:string})?.code||'').length} / 16384 bytes</span></div></div>}
-     {isDraft&&!question.excluded&&<div className="answer-hint"><Check size={15}/>作答自动保存，提交整份试卷后统一批改。</div>}
+     {!isBrowsing&&question.type==='blanks'&&!question.excluded&&<div className="blank-answer-area"><div className="answer-section-label"><Code2 size={18}/><strong>填写代码</strong><span>每空独立替换标准程序；本空全部测试通过才得满分，否则为 0 分</span></div>{Array.from({length:question.program?.blanks||0},(_,i)=><label className="blank-field" key={i}><div><strong>空 {i+1}</strong><span>{fmt(question.program?.blankPoints[i]||0)} 分</span>{isSubmitted&&(!partial||grade?.cases?.some(c=>c.blank===i))&&<span>{fmt(grade?.blankResults?.find(b=>b.blank===i)?.score??grade?.cases?.filter(c=>c.blank===i).reduce((s,c)=>s+c.points,0)??0)} 分已得</span>}</div><textarea aria-label={'空 '+(i+1)} readOnly={!isDraft} spellCheck={false} placeholder="在此输入本空代码" rows={2} value={Array.isArray(answers[question.id])?(answers[question.id] as string[])[i]||'':''} onChange={e=>{const next=Array.from({length:question.program!.blanks},(_,j)=>Array.isArray(answers[question.id])?(answers[question.id] as string[])[j]||'':'');next[i]=e.target.value;update(question,next)}}/></label>)}</div>}
+     {isBrowsing&&question.type==='code'&&question.program?.starter&&<div className="code-display"><Markdown>{'```c\n'+question.program.starter+'\n```'}</Markdown></div>}
+     {!isBrowsing&&question.type==='code'&&!question.excluded&&<div className="code-editor"><div className="editor-top"><span><Code2 size={17}/>函数代码</span><label>语言<select aria-label="编程语言" disabled={!isDraft} value={((answers[question.id] as {language?:string})?.language)||'c'} onChange={e=>{const a=answers[question.id] as {code?:string};update(question,{code:a?.code||question.program?.starter||'',language:e.target.value as 'c'|'cpp'})}}><option value="c">C · GCC 9.2 / C11</option><option value="cpp">C++ · GCC 9.2 / C++17</option></select></label></div><textarea aria-label="函数代码" spellCheck={false} readOnly={!isDraft} value={(answers[question.id] as {code?:string})?.code??question.program?.starter??''} onChange={e=>update(question,{code:e.target.value,language:((answers[question.id] as {language?:'c'|'cpp'})?.language)||'c'})} onKeyDown={e=>{if(e.key==='Tab'&&isDraft){e.preventDefault();const t=e.currentTarget,p=t.selectionStart;const text=t.value.slice(0,p)+'    '+t.value.slice(t.selectionEnd);update(question,{code:text,language:((answers[question.id] as {language?:'c'|'cpp'})?.language)||'c'});requestAnimationFrame(()=>{t.selectionStart=t.selectionEnd=p+4})}}}/><div className="editor-footer"><span>仅提交所需函数，无需 main</span><span>{new TextEncoder().encode((answers[question.id] as {code?:string})?.code||'').length} / 16384 bytes</span></div></div>}
+     {isDraft&&question.type==='code'&&question.program&&!question.excluded&&<div className="single-actions">
+      <button className="outline" disabled={singleBusy||busy} onClick={()=>openSingle(question,false)}>查看上次提交</button>
+      <button className="primary" disabled={singleBusy||busy||!answered(question,answers[question.id])} onClick={()=>openSingle(question,true)}><Send size={16}/>提交本题作答</button>
+     </div>}
+     {isDraft&&!question.excluded&&<div className="answer-hint"><Check size={15}/>{question.type==='code'?'作答自动保存。单题评测仅反馈本次运行结果。':'作答自动保存，提交整份试卷后统一批改。'}</div>}
      {isSubmitted&&!grade&&partial&&<div className="public-note"><ShieldCheck size={16}/>此题未参与本次部分评测，未计分，答案与解析保持隐藏。点击“继续答题”回到原草稿。</div>}{isSubmitted&&grade&&<Review question={question} grade={grade} attemptId={attempt!.id}/>}
     </article>}
     </div>
     {!report&&<footer className="exam-footer"><span>当前第 {active+1} 题，共 {paper.questions.length} 题</span><div><button className="outline" disabled={active===0} onClick={()=>jump(active-1)}><ArrowLeft size={15}/>上一题</button><button className="primary" disabled={active===paper.questions.length-1} onClick={()=>jump(active+1)}>下一题<ArrowRight size={15}/></button></div>{isSubmitted&&<button className="plain blue" onClick={()=>setReport(true)}>返回报告</button>}</footer>}
    </main>
   </div>}
+  {singleOpen&&single&&singleQuestion&&<SingleResult question={singleQuestion} attempt={single} close={()=>setSingleOpen(false)} retry={retrySingle} busy={singleBusy}/>}
   {notice&&<div className="toast" role="alert"><AlertCircle size={18}/>{notice}<button aria-label="关闭提示" onClick={()=>setNotice('')}><X size={16}/></button></div>}
   {confirm&&paper&&<div className="modal-backdrop"><div className="submit-modal" role="dialog" aria-modal="true" aria-label="提交整份试卷"><button className="modal-close icon-button" aria-label="取消交卷" onClick={()=>setConfirm(false)} disabled={busy}><X size={20}/></button><div className="modal-icon"><Send size={27}/></div><h2>{submitMode==='partial'?'评测已作答的部分':'准备好交卷了吗？'}</h2><p>{paper.title}</p><div className="submit-counts"><div><strong>{submitMode==='partial'?selectedQuestions.length:completed}</strong><span>{submitMode==='partial'?'已选题目':'已作答'}</span></div><div><strong>{submitMode==='partial'?gradable-selectedQuestions.length:Math.max(0,gradable-completed)}</strong><span>{submitMode==='partial'?'保持未评测':'未完成'}</span></div><div><strong>{submitMode==='partial'?fmt(partialMax):activeCatalog?.points}</strong><span>本次总分</span></div></div>{submitMode==='partial'&&<div className="partial-selection">{paper.questions.filter(q=>hasWork(q,answers[q.id])).map(q=><label key={q.id}><input type="checkbox" checked={selectedQuestions.includes(q.id)} onChange={()=>setSelectedQuestions(s=>s.includes(q.id)?s.filter(id=>id!==q.id):[...s,q.id])}/><span>{q.number}</span><strong>{q.title}</strong></label>)}{!paper.questions.some(q=>hasWork(q,answers[q.id]))&&<p>先完成至少一道题或一个程序空，再提交部分评测。</p>}</div>}<p className="submit-explainer">{submitMode==='partial'?'仅评测已勾选的作答；程序填空只评测已填写的空。其余题目不计分、不公开答案与解析。原草稿会保留，可继续答题。':'交卷后不能修改本次作答。客观题立即批改，程序逐空、逐测试点评测，完成后汇总成绩。你可以新开一次练习。'}</p><div className="modal-actions"><button className="outline" disabled={busy} onClick={()=>setConfirm(false)}>继续检查</button><button className="primary" disabled={busy||(submitMode==='partial'&&!selectedQuestions.length)} onClick={submit}>{busy?<Loader2 size={17} className="spin"/>:<Send size={16}/ >}{submitMode==='partial'?'开始部分评测':'确认提交'}</button></div></div></div>}
  </div>
@@ -139,22 +202,57 @@ function Review({question:q,grade:g,attemptId}:{question:Question;grade:Grade;at
  const [showCode,setShowCode]=useState(false);
  return <section className="review-section">
   <div className="review-heading"><strong>批改结果</strong><Verdict value={g.verdict}/><span>{fmt(g.score)} / {g.maxScore} 分</span></div>
-  {g.cases&&<div className="case-results">
+  <CaseDetails question={q} grade={g} attemptId={attemptId}/>
+  {g.auditNote&&<div className="audit-box"><ShieldCheck size={18}/><div><strong>原卷核验说明</strong><Markdown>{g.auditNote}</Markdown></div></div>}
+  <div className="explanation"><div className="explanation-title"><BookOpen size={19}/><strong>中文解析</strong></div>{g.answer&&!q.program&&<p className="correct-answer">正确答案：<strong>{Array.isArray(g.answer)?g.answer.join(q.type==='single'?' 或 ':'、'):g.answer==='T'?'T · True':g.answer==='F'?'F · False':g.answer}</strong></p>}<Markdown>{g.explanation||'本题暂无解析。'}</Markdown>{q.program&&g.answer&&<><button className="outline small reference-toggle" onClick={()=>setShowCode(!showCode)}>{showCode?'收起参考答案':'查看参考答案'}<ChevronRight size={15} className={showCode?'rotate':''}/></button>{showCode&&<div className="reference-answers">{Array.isArray(g.answer)?g.answer.map((a,i)=>a?<div key={i}><strong>空 {i+1}</strong><Markdown>{'```c\n'+a+'\n```'}</Markdown></div>:null):<Markdown>{'```c\n'+g.answer+'\n```'}</Markdown>}</div>}</>}</div>
+ </section>;
+}
+
+function CaseDetails({question:q,grade:g,attemptId}:{question:Question;grade:Grade;attemptId:string}){
+ if(!g.cases?.length)return null;
+ return <div className="case-results">
    {Array.from(new Set(g.cases.map(c=>c.blank))).map(blank=>{
     const total=g.blankResults?.find(b=>b.blank===blank);
     return <div className="case-group" key={blank}>
      {q.type==='blanks'&&<h4>空 {blank+1} · 独立评测 {total&&<><Verdict value={total.verdict}/><span>{fmt(total.score)} / {fmt(total.maxScore)} 分 · 全通过计分</span></>}</h4>}
-     <div className="case-table"><div className="case-head"><span>测试点</span><span>结果</span><span>用时</span><span>内存</span><span>{total?'失败数据':'得分 / 数据'}</span></div>
-      {g.cases!.filter(c=>c.blank===blank).map(c=><div className="case-row" key={c.index}><span>#{c.index+1}</span><Verdict value={c.verdict}/><span>{c.timeMs==null?'—':c.timeMs+' ms'}</span><span>{c.memoryKb==null?'—':fmt(c.memoryKb/1024)+' MB'}</span><span className="case-score-action">{!total&&<>{fmt(c.points)} / {fmt(c.maxPoints)}</>}{total&&c.verdict==='AC'&&<span className="muted">通过</span>}{['WA','CE','TLE','MLE','RE','OLE'].includes(c.verdict)&&<a className="download-case" href={'/api/attempts/'+attemptId+'/cases/'+q.id+'/'+c.blank+'/'+c.index} download title={'下载测试点 '+(c.index+1)+' 数据'}><Download size={13}/><span>下载</span></a>}</span></div>)}
+     <div className="case-table"><div className="case-head"><span>测试点</span><span>结果</span><span>用时</span><span>内存</span><span>{total?'数据':'得分 / 数据'}</span></div>
+      {g.cases!.filter(c=>c.blank===blank).map(c=><div className="case-row" key={c.index}><span>#{c.index+1}</span><Verdict value={c.verdict}/><span>{c.timeMs==null?'—':c.timeMs+' ms'}</span><span>{c.memoryKb==null?'—':fmt(c.memoryKb/1024)+' MB'}</span><span className="case-score-action">{!total&&<>{fmt(c.points)} / {fmt(c.maxPoints)}</>}{total&&c.verdict==='AC'&&<span className="muted">通过</span>}{canDownloadCase(c.verdict)&&<a className="download-case" href={'/api/attempts/'+attemptId+'/cases/'+q.id+'/'+c.blank+'/'+c.index} download title={'下载测试点 '+(c.index+1)+' 数据'}><Download size={13}/><span>下载</span></a>}</span></div>)}
      </div>
-     {g.cases!.find(c=>c.blank===blank&&c.diagnostic)?.diagnostic&&<details className="compile-diagnostic"><summary>查看编译信息</summary><pre>{g.cases!.find(c=>c.blank===blank&&c.diagnostic)?.diagnostic}</pre></details>}
+     {g.cases!.some(c=>c.blank===blank&&c.verdict==='CE')&&<details className="compile-diagnostic" open><summary>编译信息</summary><pre>{g.cases!.find(c=>c.blank===blank&&c.verdict==='CE'&&c.diagnostic)?.diagnostic||'评测服务未返回编译日志。'}</pre></details>}
     </div>;
    })}
-   <p className="muted">{g.blankResults?'每空所有测试点均 AC 才得该空满分，否则为 0 分。各空互不影响。':q.type==='blanks'?'此历史记录按提交时的逐测试点规则计分。':'各测试点独立运行，按本次提交保存的分值计分。'}失败的测试点可下载输入和期望输出，其他测试点数据保持隐藏。</p>
-  </div>}
-  {g.auditNote&&<div className="audit-box"><ShieldCheck size={18}/><div><strong>原卷核验说明</strong><Markdown>{g.auditNote}</Markdown></div></div>}
-  <div className="explanation"><div className="explanation-title"><BookOpen size={19}/><strong>中文解析</strong></div>{g.answer&&!q.program&&<p className="correct-answer">正确答案：<strong>{Array.isArray(g.answer)?g.answer.join(q.type==='single'?' 或 ':'、'):g.answer==='T'?'T · True':g.answer==='F'?'F · False':g.answer}</strong></p>}<Markdown>{g.explanation||'本题暂无解析。'}</Markdown>{q.program&&g.answer&&<><button className="outline small reference-toggle" onClick={()=>setShowCode(!showCode)}>{showCode?'收起参考答案':'查看参考答案'}<ChevronRight size={15} className={showCode?'rotate':''}/></button>{showCode&&<div className="reference-answers">{Array.isArray(g.answer)?g.answer.map((a,i)=>a?<div key={i}><strong>空 {i+1}</strong><Markdown>{'```c\n'+a+'\n```'}</Markdown></div>:null):<Markdown>{'```c\n'+g.answer+'\n```'}</Markdown>}</div>}</>}</div>
- </section>;
+   <p className="muted">{g.blankResults?'每空所有测试点均 AC 才得该空满分，否则为 0 分。各空互不影响。':q.type==='blanks'?'此历史记录按提交时的逐测试点规则计分。':'各测试点独立运行，按本次提交保存的分值计分。'}已有评测结果的测试点可下载输入和期望输出。</p>
+  </div>;
+}
+
+function SingleResult({question,attempt,close,retry,busy}:{question:Question;attempt:Attempt;close:()=>void;retry:()=>void;busy:boolean}){
+ const dialog=useRef<HTMLDialogElement>(null);
+ useEffect(()=>{dialog.current?.showModal();},[]);
+ const grade=attempt.results[0];
+ const answer=attempt.answers[question.id];
+ const code=answer&&typeof answer==='object'&&!Array.isArray(answer)?answer:undefined;
+ const time=Math.max(...(grade?.cases||[]).map(c=>c.timeMs??-1),-1);
+ const memory=Math.max(...(grade?.cases||[]).map(c=>c.memoryKb??-1),-1);
+ return <dialog ref={dialog} className="single-dialog" aria-labelledby="single-result-title" onClose={close}>
+  <header><h2 id="single-result-title">单题提交结果</h2><button className="icon-button" aria-label="关闭结果" onClick={()=>dialog.current?.close()}><X size={20}/></button></header>
+  <div className="single-dialog-content">
+   <dl className="single-summary" aria-live="polite">
+    <div><dt>题目</dt><dd>{question.number} · {question.title}</dd></div>
+    <div><dt>语言</dt><dd>{code?.language==='cpp'?'C++17':'C11'}</dd></div>
+    <div><dt>提交时间</dt><dd>{attempt.submittedAt?date(attempt.submittedAt):'—'}</dd></div>
+    <div><dt>状态</dt><dd>{attempt.status==='error'?<Verdict value="SYSTEM_ERROR"/>:<Verdict value={grade?.verdict||'JUDGING'}/>}</dd></div>
+    <div><dt>得分</dt><dd>{fmt(attempt.score)} / {fmt(attempt.maxScore)}{attempt.status!=='completed'?'（暂计）':''}</dd></div>
+    <div><dt>峰值用时</dt><dd>{time<0?'—':time+' ms'}</dd></div>
+    <div><dt>峰值内存</dt><dd>{memory<0?'—':fmt(memory/1024)+' MB'}</dd></div>
+   </dl>
+   {attempt.error&&<div className="error-banner"><AlertCircle size={16}/><span>{attempt.error}</span><button className="outline small" disabled={busy} onClick={retry}>重试评测</button></div>}
+   {!!grade?.cases?.length&&<section aria-labelledby="single-cases-title">
+    <h3 id="single-cases-title" className="single-cases-title">评测明细</h3>
+    <CaseDetails grade={grade} question={question} attemptId={attempt.id}/>
+   </section>}
+   {code&&<details className="submitted-code"><summary>提交代码</summary><pre>{code.code}</pre></details>}
+  </div>
+ </dialog>
 }
 
 function SignInPrompt({href}:{href:string}){return <div className="sign-in-prompt"><ShieldCheck size={30}/><h3>登录后查看个人记录</h3><p>草稿、成绩和错题仅你本人可见。</p><a href={href} target="_top" className="primary small">使用 ChatGPT 登录</a></div>}

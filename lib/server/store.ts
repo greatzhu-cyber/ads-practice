@@ -1,17 +1,20 @@
 import { env } from 'cloudflare:workers';
-import type { Answer, Attempt, Grade, Paper, Scope } from '../types';
+import type { Answer, Attempt, Grade, Paper, Question, Scope } from '../types';
 import { getPaper } from './catalog';
 import { answeredScope, scopeScore, selectedAnswers } from './scope';
 import { aggregate, enqueueChunk, plannedJobs, refreshJobs, type Job, type JudgeEnv } from './judge';
-export type Row={mode:'full'|'partial';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
+export type Row={mode:'full'|'partial'|'single';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
 export const runtime=()=>env as Cloudflare.Env & JudgeEnv;
 export function identity(req:Request){const id=req.headers.get('oai-authenticated-user-id');if(id&&req.headers.get('oai-authenticated-user-email'))return id;if(import.meta.env.DEV)return 'preview-owner';throw Object.assign(Error('请先登录后再作答。'),{status:401});}
 export function db(){if(!env.DB)throw Error('数据库未就绪，请稍后再试。');return env.DB;}
 export async function findAttempt(id:string,owner:string){const row=await db().prepare('SELECT * FROM attempts WHERE id=? AND owner=?').bind(id,owner).first<Row>();if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});return row;}
 export function publicAttempt(row:Row):Attempt{
  const paper=getPaper(row.paper_id)!;
- const results:Grade[]=row.status==='draft'?[]:JSON.parse(row.results);
- const scope:Scope|undefined=row.mode==='partial'?JSON.parse(row.scope):undefined;
+ const snapshot:Grade[]=row.status==='draft'?[]:JSON.parse(row.results);
+ const results=row.mode==='single'
+  ? snapshot.map(({questionId,score,maxScore,verdict,cases})=>({questionId,score,maxScore,verdict,cases}))
+  : snapshot;
+ const scope:Scope|undefined=row.mode==='full'?undefined:JSON.parse(row.scope);
  const currentPaperMax=paper.questions.reduce((sum,q)=>sum+q.points,0);
  const savedMax=results.length?results.reduce((sum,result)=>sum+result.maxScore,0):undefined;
  return {
@@ -35,7 +38,7 @@ export async function processAttempt(row:Row){
  // A refresh advances program jobs. Objective grades are fixed at submission.
  const savedGrades=new Map((JSON.parse(row.results) as Grade[]).map(grade=>[grade.questionId,grade]));
  const programIds=new Set(paper.questions.filter(q=>q.judge).map(q=>q.id));
- const results=aggregate(paper,answers,jobs,row.mode==='partial'?JSON.parse(row.scope):undefined)
+ const results=aggregate(paper,answers,jobs,row.mode==='full'?undefined:JSON.parse(row.scope))
   .map(grade=>programIds.has(grade.questionId)?grade:savedGrades.get(grade.questionId)??grade);
  const hasPending=jobs.some(j=>['QUEUED','RUNNING'].includes(j.verdict));
  const systemError=jobs.some(j=>j.verdict==='SYSTEM_ERROR');
@@ -57,6 +60,38 @@ export async function savePartial(row:Row,paper:Paper,selected?:string[]){
  const answers=selectedAnswers(allAnswers,scope),jobs=plannedJobs(paper,answers),results=aggregate(paper,answers,jobs,scope),id=crypto.randomUUID(),now=Date.now();
  await db().prepare('INSERT INTO attempts (id,owner,paper_id,mode,scope,parent_id,status,answers,flags,results,jobs,created_at,updated_at,submitted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id,row.owner,row.paper_id,'partial',JSON.stringify(scope),row.id,jobs.length?'judging':'completed',JSON.stringify(answers),row.flags,JSON.stringify(results),JSON.stringify(jobs),row.created_at,now,now).run();
  return findAttempt(id,row.owner);
+}
+
+export async function latestSingle(row:Row,questionId:string,pendingOnly=false){
+ const scope=JSON.stringify({[questionId]:null});
+ return db().prepare(`SELECT * FROM attempts WHERE owner=? AND parent_id=? AND mode='single' AND scope=?
+  ${pendingOnly?"AND status='judging'":''} ORDER BY submitted_at DESC, rowid DESC LIMIT 1`)
+  .bind(row.owner,row.id,scope).first<Row>();
+}
+
+export async function saveSingle(row:Row,paper:Paper,question:Question,value:unknown){
+ if(row.status!=='draft')throw Object.assign(Error('请在答题草稿中提交本题。'),{status:409});
+ const answers=validateAnswers(paper,{[question.id]:value});
+ const scope=answeredScope(paper,answers,[question.id]);
+ if(!Object.hasOwn(scope,question.id))throw Object.assign(Error('请先填写本题代码。'),{status:400});
+ const jobs=plannedJobs(paper,answers),results=aggregate(paper,answers,jobs,scope);
+ const id=crypto.randomUUID(),now=Date.now(),scopeJson=JSON.stringify(scope);
+ const inserted=await db().prepare(`INSERT INTO attempts (id,owner,paper_id,mode,scope,parent_id,status,answers,results,jobs,created_at,updated_at,submitted_at)
+  SELECT ?,owner,paper_id,'single',?,id,'judging',?,?,?,?,?,?
+  FROM attempts WHERE id=? AND owner=? AND status='draft'
+  AND NOT EXISTS (SELECT 1 FROM attempts WHERE owner=? AND parent_id=? AND mode='single' AND scope=? AND status='judging')`)
+  .bind(id,scopeJson,JSON.stringify(answers),JSON.stringify(results),JSON.stringify(jobs),now,now,now,row.id,row.owner,row.owner,row.id,scopeJson).run();
+ if(inserted.meta.changes)return findAttempt(id,row.owner);
+ const pending=await latestSingle(row,question.id,true);
+ if(pending){
+  const previous=(JSON.parse(pending.answers) as Record<string,Answer>)[question.id];
+  const submitted=answers[question.id];
+  if(previous&&submitted&&typeof previous==='object'&&typeof submitted==='object'
+   &&!Array.isArray(previous)&&!Array.isArray(submitted)
+   &&previous.code===submitted.code&&previous.language===submitted.language)return pending;
+  throw Object.assign(Error('本题已有评测在进行，请先查看上次提交。'),{status:409});
+ }
+ throw Object.assign(Error('草稿状态已更新，请刷新后再试。'),{status:409});
 }
 
 export function json(value:unknown,status=200){return Response.json(value,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});}
