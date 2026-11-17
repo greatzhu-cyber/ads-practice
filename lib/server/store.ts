@@ -8,7 +8,23 @@ export const runtime=()=>env as Cloudflare.Env & JudgeEnv;
 export function identity(req:Request){const id=req.headers.get('oai-authenticated-user-id');if(id&&req.headers.get('oai-authenticated-user-email'))return id;if(import.meta.env.DEV)return 'preview-owner';throw Object.assign(Error('请先登录后再作答。'),{status:401});}
 export function db(){if(!env.DB)throw Error('数据库未就绪，请稍后再试。');return env.DB;}
 export async function findAttempt(id:string,owner:string){const row=await db().prepare('SELECT * FROM attempts WHERE id=? AND owner=?').bind(id,owner).first<Row>();if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});return row;}
-export function publicAttempt(row:Row):Attempt{const paper=getPaper(row.paper_id)!;const results:Grade[]=row.status==='draft'?[]:JSON.parse(row.results);return {mode:row.mode,parentDraftId:row.parent_id,scope:row.mode==='partial'?JSON.parse(row.scope):undefined,paperMaxScore:paper.questions.reduce((s,q)=>s+q.points,0),id:row.id,paperId:row.paper_id,paperTitle:paper.title,status:row.status,answers:JSON.parse(row.answers),flags:JSON.parse(row.flags),results,createdAt:row.created_at,updatedAt:row.updated_at,submittedAt:row.submitted_at,error:row.error,score:Math.round(results.reduce((s,r)=>s+r.score,0)*100)/100,maxScore:row.mode==='partial'?scopeScore(paper,JSON.parse(row.scope)):paper.questions.reduce((s,q)=>s+q.points,0),sourceNotes:row.status==='draft'||row.mode==='partial'?undefined:paper.sourceNotes};}
+export function publicAttempt(row:Row):Attempt{
+ const paper=getPaper(row.paper_id)!;
+ const results:Grade[]=row.status==='draft'?[]:JSON.parse(row.results);
+ const scope:Scope|undefined=row.mode==='partial'?JSON.parse(row.scope):undefined;
+ const currentPaperMax=paper.questions.reduce((sum,q)=>sum+q.points,0);
+ const savedMax=results.length?results.reduce((sum,result)=>sum+result.maxScore,0):undefined;
+ return {
+  mode:row.mode,parentDraftId:row.parent_id,scope,
+  paperMaxScore:scope?currentPaperMax:savedMax??currentPaperMax,
+  id:row.id,paperId:row.paper_id,paperTitle:paper.title,status:row.status,
+  answers:JSON.parse(row.answers),flags:JSON.parse(row.flags),results,
+  createdAt:row.created_at,updatedAt:row.updated_at,submittedAt:row.submitted_at,error:row.error,
+  score:Math.round(results.reduce((sum,result)=>sum+result.score,0)*100)/100,
+  maxScore:savedMax??(scope?scopeScore(paper,scope):currentPaperMax),
+  sourceNotes:row.status==='draft'||scope?undefined:paper.sourceNotes
+ };
+}
 export async function processAttempt(row:Row){
  if(row.status!=='judging')return row;
  const paper=getPaper(row.paper_id)!;const answers=JSON.parse(row.answers);const jobs:Job[]=JSON.parse(row.jobs);let error:string|null=null;
@@ -16,7 +32,11 @@ export async function processAttempt(row:Row){
   if(jobs.some(j=>!j.token&&j.verdict==='QUEUED'))await enqueueChunk(paper,answers,jobs,runtime());
   else await refreshJobs(paper,jobs,runtime());
  }catch(e){error=e instanceof Error?e.message:'评测服务暂不可用。';}
- const results=aggregate(paper,answers,jobs,row.mode==='partial'?JSON.parse(row.scope):undefined);
+ // A refresh advances program jobs. Objective grades are fixed at submission.
+ const savedGrades=new Map((JSON.parse(row.results) as Grade[]).map(grade=>[grade.questionId,grade]));
+ const programIds=new Set(paper.questions.filter(q=>q.judge).map(q=>q.id));
+ const results=aggregate(paper,answers,jobs,row.mode==='partial'?JSON.parse(row.scope):undefined)
+  .map(grade=>programIds.has(grade.questionId)?grade:savedGrades.get(grade.questionId)??grade);
  const hasPending=jobs.some(j=>['QUEUED','RUNNING'].includes(j.verdict));
  const systemError=jobs.some(j=>j.verdict==='SYSTEM_ERROR');
  const status=error||systemError?'error':hasPending?'judging':'completed';
