@@ -1,7 +1,7 @@
 import type { Answer, Attempt, CaseResult, Grade, Paper, Question } from './types';
 
 const names:Record<string,string>={AC:'正确 / 通过',WA:'答案错误',PARTIAL:'部分通过',CE:'编译错误',TLE:'运行超时',MLE:'内存超限',RE:'运行错误',OLE:'输出超限',UNANSWERED:'未作答',EXCLUDED:'不计分',JUDGING:'评测中',QUEUED:'排队中',RUNNING:'运行中',SYSTEM_ERROR:'评测服务异常',NOT_SUBMITTED:'未参与本次提交'};
-const types:Record<string,string>={boolean:'判断题',single:'单选题',multiple:'多选题',blanks:'程序填空',code:'函数编程'};
+const types:Record<string,string>={boolean:'判断题',single:'单选题',multiple:'多选题',blanks:'程序填空',code:'编程题'};
 const fmt=(n:number)=>Number.isInteger(n)?String(n):String(Math.round(n*100)/100);
 const status=(s:string)=>`${names[s]||s}（${s}）`;
 const cell=(s:string)=>s.replace(/\|/g,'\\|').replace(/[\r\n]+/g,' ');

@@ -11,7 +11,7 @@ export interface Question {
   options?: Option[]; figures?: string[]; topics?: string[]; excluded?: boolean;
   answer?: string | string[]; explanation?: string; blankExplanations?: string[]; auditNote?: string;
   source?: string; sourceRef?: {file:string;number:string}; displayCode?: string; publicNote?: string; judge?: JudgeSpec;
-  program?: { starter: string; timeMs: number; memoryMb: number; blanks: number; blankPoints: number[]; casePoints?: number[]; blankScoring?: 'all-or-nothing'; driverCode?: string; testCount: number };
+  program?: { submissionMode?: 'function'|'program'; starter: string; timeMs: number; memoryMb: number; blanks: number; blankPoints: number[]; casePoints?: number[]; blankScoring?: 'all-or-nothing'; driverCode?: string; testCount: number };
 }
 export interface Paper { order?:number; label?:string; id: string; title: string; subtitle: string; sourceName: string; durationMinutes: number; sourceNotes?: string[]; questions: Question[] }
 export interface PaperSummary { label?:string; id: string; title: string; subtitle: string; total: number; points: number; objective: number; programs: number; excluded: number; durationMinutes: number; topics: string[] }
