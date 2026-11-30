@@ -16,9 +16,9 @@ export async function findAttempt(id:string,owner:string){
    WHERE partial.parent_id=draft.id AND partial.owner=draft.owner AND partial.mode='partial') AS locked_question_ids
   FROM attempts AS draft WHERE draft.id=? AND draft.owner=?`).bind(id,owner).first<Row>();
  if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});
- if(row.status==='draft'){
-  const children=await db().prepare("SELECT id,status,error,results,scope FROM attempts WHERE parent_id=? AND owner=? AND paper_id=? AND mode='partial' ORDER BY submitted_at DESC,rowid DESC").bind(row.id,owner,row.paper_id).all<Pick<Row,'id'|'status'|'error'|'results'|'scope'>>();
-  row.partial_reviews=children.results.map(child=>({attemptId:child.id,status:child.status,error:child.error,results:(JSON.parse(child.results) as Grade[]).filter(g=>Object.hasOwn(JSON.parse(child.scope),g.questionId))}));
+ if(row.status==='draft'||row.mode==='partial'&&row.parent_id){
+  const children=await db().prepare("SELECT id,status,error,results,scope,answers FROM attempts WHERE parent_id=? AND owner=? AND paper_id=? AND mode='partial' AND id!=? AND submitted_at<=? ORDER BY submitted_at DESC,rowid DESC").bind(row.status==='draft'?row.id:row.parent_id,owner,row.paper_id,row.id,row.status==='draft'?Number.MAX_SAFE_INTEGER:row.submitted_at).all<Pick<Row,'id'|'status'|'error'|'results'|'scope'|'answers'>>();
+  row.partial_reviews=children.results.map(child=>({answers:Object.fromEntries(Object.entries(JSON.parse(child.answers)).filter(([id])=>Object.hasOwn(JSON.parse(child.scope),id))) as Record<string,Answer>,attemptId:child.id,status:child.status,error:child.error,results:(JSON.parse(child.results) as Grade[]).filter(g=>Object.hasOwn(JSON.parse(child.scope),g.questionId))}));
  }
  return row;
 }
