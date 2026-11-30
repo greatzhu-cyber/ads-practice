@@ -3,11 +3,41 @@ import type { Answer, Attempt, Grade, Paper, Question, Scope } from '../types';
 import { getPaper } from './catalog';
 import { answeredScope, scopeScore, selectedAnswers } from './scope';
 import { aggregate, enqueueChunk, plannedJobs, refreshJobs, type Job, type JudgeEnv } from './judge';
-export type Row={mode:'full'|'partial'|'single';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
+export type Row={locked_question_ids?:string;mode:'full'|'partial'|'single';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
 export const runtime=()=>env as Cloudflare.Env & JudgeEnv;
 export function identity(req:Request){const id=req.headers.get('oai-authenticated-user-id');if(id&&req.headers.get('oai-authenticated-user-email'))return id;if(import.meta.env.DEV)return 'preview-owner';throw Object.assign(Error('请先登录后再作答。'),{status:401});}
 export function db(){if(!env.DB)throw Error('数据库未就绪，请稍后再试。');return env.DB;}
-export async function findAttempt(id:string,owner:string){const row=await db().prepare('SELECT * FROM attempts WHERE id=? AND owner=?').bind(id,owner).first<Row>();if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});return row;}
+// Submitted partial snapshots are the durable source of locks, including old
+// submissions. Only question IDs are added to the draft DTO, never answer keys.
+export async function findAttempt(id:string,owner:string){
+ const row=await db().prepare(`SELECT draft.*,
+  (SELECT json_group_array(DISTINCT scoped.key)
+   FROM attempts AS partial, json_each(partial.scope) AS scoped
+   WHERE partial.parent_id=draft.id AND partial.owner=draft.owner AND partial.mode='partial') AS locked_question_ids
+  FROM attempts AS draft WHERE draft.id=? AND draft.owner=?`).bind(id,owner).first<Row>();
+ if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});return row;
+}
+export const lockedQuestions=(row:Row):string[]=>JSON.parse(row.locked_question_ids||'[]');
+
+export async function saveDraft(row:Row,answers:Record<string,Answer>,flags:string[]){
+ const locked=lockedQuestions(row),saved=JSON.parse(row.answers) as Record<string,Answer>;
+ const sameAnswer=(a:Answer|undefined,b:Answer|undefined)=>{
+  if(a&&b&&typeof a==='object'&&typeof b==='object'&&!Array.isArray(a)&&!Array.isArray(b))return a.code===b.code&&a.language===b.language;
+  return JSON.stringify(a)===JSON.stringify(b);
+ };
+ if(locked.some(id=>!sameAnswer(saved[id],answers[id])))throw Object.assign(Error('部分评测过的题目已锁定，不能修改或清空答案。请刷新后继续其他题目。'),{status:409});
+ // Compare-and-swap plus the live snapshot check prevents a stale tab from
+ // changing a question if another request partially submits it in the meantime.
+ const result=await db().prepare(`UPDATE attempts SET answers=?,flags=?,updated_at=?
+  WHERE id=? AND owner=? AND status='draft' AND answers=?
+  AND NOT EXISTS (
+   SELECT 1 FROM attempts AS partial, json_each(partial.scope) AS scoped
+   WHERE partial.parent_id=attempts.id AND partial.owner=attempts.owner AND partial.mode='partial'
+   AND scoped.key NOT IN (SELECT value FROM json_each(?)))`)
+  .bind(JSON.stringify(answers),JSON.stringify(flags),Date.now(),row.id,row.owner,row.answers,JSON.stringify(locked)).run();
+ if(!result.meta.changes)throw Object.assign(Error('作答或评测状态已更新，请刷新后继续答题。'),{status:409});
+ return findAttempt(row.id,row.owner);
+}
 export function publicAttempt(row:Row):Attempt{
  const paper=getPaper(row.paper_id)!;
  const snapshot:Grade[]=row.status==='draft'?[]:JSON.parse(row.results);
@@ -18,7 +48,7 @@ export function publicAttempt(row:Row):Attempt{
  const currentPaperMax=paper.questions.reduce((sum,q)=>sum+q.points,0);
  const savedMax=results.length?results.reduce((sum,result)=>sum+result.maxScore,0):undefined;
  return {
-  mode:row.mode,parentDraftId:row.parent_id,scope,
+  mode:row.mode,parentDraftId:row.parent_id,scope,lockedQuestionIds:row.status==='draft'?lockedQuestions(row):undefined,
   paperMaxScore:scope?currentPaperMax:savedMax??currentPaperMax,
   id:row.id,paperId:row.paper_id,paperTitle:paper.title,status:row.status,
   answers:JSON.parse(row.answers),flags:JSON.parse(row.flags),results,
@@ -39,7 +69,12 @@ export async function processAttempt(row:Row){
  const savedGrades=new Map((JSON.parse(row.results) as Grade[]).map(grade=>[grade.questionId,grade]));
  const programIds=new Set(paper.questions.filter(q=>q.judge).map(q=>q.id));
  const results=aggregate(paper,answers,jobs,row.mode==='full'?undefined:JSON.parse(row.scope))
-  .map(grade=>programIds.has(grade.questionId)?grade:savedGrades.get(grade.questionId)??grade);
+  .map(grade=>{
+   const saved=savedGrades.get(grade.questionId);
+   // Newly completed programming questions must not rescore a historical
+   // EXCLUDED snapshot while unrelated jobs from that attempt are refreshed.
+   return saved?.verdict==='EXCLUDED'||!programIds.has(grade.questionId)?saved??grade:grade;
+  });
  const hasPending=jobs.some(j=>['QUEUED','RUNNING'].includes(j.verdict));
  const systemError=jobs.some(j=>j.verdict==='SYSTEM_ERROR');
  const status=error||systemError?'error':hasPending?'judging':'completed';
@@ -48,17 +83,27 @@ export async function processAttempt(row:Row){
 }
 export async function saveSubmit(row:Row,paper:Paper){
  const jobs=plannedJobs(paper,JSON.parse(row.answers)),results=aggregate(paper,JSON.parse(row.answers),jobs);const now=Date.now();
- const updated=await db().prepare('UPDATE attempts SET status=?,jobs=?,results=?,submitted_at=?,updated_at=? WHERE id=? AND owner=? AND status=\'draft\'').bind(jobs.length?'judging':'completed',JSON.stringify(jobs),JSON.stringify(results),now,now,row.id,row.owner).run();
- if(!updated.meta.changes)throw Object.assign(Error('这份试卷已经提交，请刷新查看结果。'),{status:409});
+ const updated=await db().prepare('UPDATE attempts SET status=?,jobs=?,results=?,submitted_at=?,updated_at=? WHERE id=? AND owner=? AND status=\'draft\' AND answers=?').bind(jobs.length?'judging':'completed',JSON.stringify(jobs),JSON.stringify(results),now,now,row.id,row.owner,row.answers).run();
+ if(!updated.meta.changes)throw Object.assign(Error('作答或提交状态已更新，请刷新后再提交。'),{status:409});
  return findAttempt(row.id,row.owner);
 }
 
 export async function savePartial(row:Row,paper:Paper,selected?:string[]){
  if(row.status!=='draft')throw Object.assign(Error('请从草稿提交部分评测。'),{status:409});
- const allAnswers=JSON.parse(row.answers),scope=answeredScope(paper,allAnswers,selected);
+ const locked=lockedQuestions(row);
+ if(selected?.some(id=>locked.includes(id)))throw Object.assign(Error('部分评测过的题目已锁定，请仅选择未评测题目。'),{status:409});
+ const allAnswers=JSON.parse(row.answers),scope=answeredScope(paper,allAnswers,selected??paper.questions.filter(q=>!locked.includes(q.id)).map(q=>q.id));
  if(!Object.keys(scope).length)throw Object.assign(Error('请至少选择一道已作答的题目。'),{status:400});
  const answers=selectedAnswers(allAnswers,scope),jobs=plannedJobs(paper,answers),results=aggregate(paper,answers,jobs,scope),id=crypto.randomUUID(),now=Date.now();
- await db().prepare('INSERT INTO attempts (id,owner,paper_id,mode,scope,parent_id,status,answers,flags,results,jobs,created_at,updated_at,submitted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id,row.owner,row.paper_id,'partial',JSON.stringify(scope),row.id,jobs.length?'judging':'completed',JSON.stringify(answers),row.flags,JSON.stringify(results),JSON.stringify(jobs),row.created_at,now,now).run();
+ const inserted=await db().prepare(`INSERT INTO attempts (id,owner,paper_id,mode,scope,parent_id,status,answers,flags,results,jobs,created_at,updated_at,submitted_at)
+  SELECT ?,draft.owner,draft.paper_id,'partial',?,draft.id,?,?,draft.flags,?,?,draft.created_at,?,?
+  FROM attempts AS draft WHERE draft.id=? AND draft.owner=? AND draft.status='draft' AND draft.answers=?
+  AND NOT EXISTS (
+   SELECT 1 FROM attempts AS partial, json_each(partial.scope) AS scoped
+   WHERE partial.parent_id=draft.id AND partial.owner=draft.owner AND partial.mode='partial'
+   AND scoped.key IN (SELECT key FROM json_each(?)))`)
+  .bind(id,JSON.stringify(scope),jobs.length?'judging':'completed',JSON.stringify(answers),JSON.stringify(results),JSON.stringify(jobs),now,now,row.id,row.owner,row.answers,JSON.stringify(scope)).run();
+ if(!inserted.meta.changes)throw Object.assign(Error('作答或评测状态已更新，请刷新后重新选择未评测题目。'),{status:409});
  return findAttempt(id,row.owner);
 }
 
@@ -71,6 +116,7 @@ export async function latestSingle(row:Row,questionId:string,pendingOnly=false){
 
 export async function saveSingle(row:Row,paper:Paper,question:Question,value:unknown){
  if(row.status!=='draft')throw Object.assign(Error('请在答题草稿中提交本题。'),{status:409});
+ if(lockedQuestions(row).includes(question.id))throw Object.assign(Error('本题已部分评测，作答已锁定。'),{status:409});
  const answers=validateAnswers(paper,{[question.id]:value});
  const scope=answeredScope(paper,answers,[question.id]);
  if(!Object.hasOwn(scope,question.id))throw Object.assign(Error('请先填写本题代码。'),{status:400});
@@ -79,8 +125,11 @@ export async function saveSingle(row:Row,paper:Paper,question:Question,value:unk
  const inserted=await db().prepare(`INSERT INTO attempts (id,owner,paper_id,mode,scope,parent_id,status,answers,results,jobs,created_at,updated_at,submitted_at)
   SELECT ?,owner,paper_id,'single',?,id,'judging',?,?,?,?,?,?
   FROM attempts WHERE id=? AND owner=? AND status='draft'
-  AND NOT EXISTS (SELECT 1 FROM attempts WHERE owner=? AND parent_id=? AND mode='single' AND scope=? AND status='judging')`)
-  .bind(id,scopeJson,JSON.stringify(answers),JSON.stringify(results),JSON.stringify(jobs),now,now,now,row.id,row.owner,row.owner,row.id,scopeJson).run();
+  AND NOT EXISTS (SELECT 1 FROM attempts WHERE owner=? AND parent_id=? AND mode='single' AND scope=? AND status='judging')
+  AND NOT EXISTS (
+   SELECT 1 FROM attempts AS partial, json_each(partial.scope) AS scoped
+   WHERE partial.owner=? AND partial.parent_id=? AND partial.mode='partial' AND scoped.key=?)`)
+  .bind(id,scopeJson,JSON.stringify(answers),JSON.stringify(results),JSON.stringify(jobs),now,now,now,row.id,row.owner,row.owner,row.id,scopeJson,row.owner,row.id,question.id).run();
  if(inserted.meta.changes)return findAttempt(id,row.owner);
  const pending=await latestSingle(row,question.id,true);
  if(pending){
