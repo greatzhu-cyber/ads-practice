@@ -19,6 +19,6 @@ export interface CaseResult { index: number; blank: number; verdict: string; poi
 export interface BlankResult {blank:number;score:number;maxScore:number;verdict:string}
 export interface Grade { questionId: string; score: number; maxScore: number; verdict: string; cases?: CaseResult[]; blankResults?: BlankResult[]; answer?: string | string[]; explanation?: string; auditNote?: string }
 export type Scope = Record<string,number[] | null>;
-export interface Attempt { isSummary?:boolean; lockedQuestionIds?:string[]; mode?: 'full'|'partial'|'single'; parentDraftId?:string|null; scope?:Scope; paperMaxScore?:number; id: string; paperId: string; paperTitle?: string; status: string; answers: Record<string, Answer>; flags: string[]; results: Grade[]; createdAt: number; updatedAt: number; submittedAt: number | null; error: string | null; score: number; maxScore: number; sourceNotes?: string[] }
+export interface Attempt { partialReviews?:{attemptId:string;status:string;error:string|null;results:Grade[]}[]; isSummary?:boolean; lockedQuestionIds?:string[]; mode?: 'full'|'partial'|'single'; parentDraftId?:string|null; scope?:Scope; paperMaxScore?:number; id: string; paperId: string; paperTitle?: string; status: string; answers: Record<string, Answer>; flags: string[]; results: Grade[]; createdAt: number; updatedAt: number; submittedAt: number | null; error: string | null; score: number; maxScore: number; sourceNotes?: string[] }
 
 export interface Session {authenticated:boolean;displayName:string|null;initials:string;signInUrl:string;signOutUrl:string|null}

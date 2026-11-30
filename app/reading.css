@@ -399,3 +399,18 @@ body { background: var(--surface); }
 .group-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .group-progress { font-size: 11px; font-weight: 450; color: var(--muted); }
 .week-chip { display: inline-flex; align-items: center; padding: 4px 8px; border-radius: 6px; background: var(--blue-soft); color: #405a83; font-size: 12px; }
+
+.draft-review { margin-top:24px; padding:18px 20px; border:1px solid #dce5f2; border-radius:10px; }
+.draft-review.review-correct { border-left:4px solid #219e77; background:#f2fbf6; }
+.draft-review.review-incorrect { border-left:4px solid #d54d55; background:#fff6f6; }
+.draft-review.review-pending { border-left:4px solid #d49b36; background:#fffbf2; }
+.draft-review details > summary { cursor:pointer; font-weight:600; padding:10px 0; }
+.number-tile.correct.current { outline:3px solid #219e77; outline-offset:2px; }
+.number-tile.incorrect.current { outline:3px solid #d54d55; outline-offset:2px; }
+
+.number-tile.correct { color:#146443; background:#e0f5e9; border-color:#83cba4; }
+.number-tile.incorrect { color:#a92f3a; background:#fde7e9; border-color:#e9a1a8; }
+.option.right-answer { border-color:#69b48c; background:#edf9f2; }
+.option.wrong-answer { border-color:#df929b; background:#fff0f1; }
+.lg-correct { background:#e0f5e9 !important; border:1px solid #83cba4 !important; }
+.lg-incorrect { background:#fde7e9 !important; border:1px solid #e9a1a8 !important; }

@@ -3,19 +3,24 @@ import type { Answer, Attempt, Grade, Paper, Question, Scope } from '../types';
 import { getPaper } from './catalog';
 import { answeredScope, scopeScore, selectedAnswers } from './scope';
 import { aggregate, enqueueChunk, plannedJobs, refreshJobs, type Job, type JudgeEnv } from './judge';
-export type Row={locked_question_ids?:string;mode:'full'|'partial'|'single';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
+export type Row={partial_reviews?:Attempt['partialReviews'];locked_question_ids?:string;mode:'full'|'partial'|'single';scope:string;parent_id:string|null;id:string;owner:string;paper_id:string;status:string;answers:string;flags:string;results:string;jobs:string;error:string|null;created_at:number;updated_at:number;submitted_at:number|null};
 export const runtime=()=>env as Cloudflare.Env & JudgeEnv;
 export function identity(req:Request){const id=req.headers.get('oai-authenticated-user-id');if(id&&req.headers.get('oai-authenticated-user-email'))return id;if(import.meta.env.DEV)return 'preview-owner';throw Object.assign(Error('请先登录后再作答。'),{status:401});}
 export function db(){if(!env.DB)throw Error('数据库未就绪，请稍后再试。');return env.DB;}
 // Submitted partial snapshots are the durable source of locks, including old
-// submissions. Only question IDs are added to the draft DTO, never answer keys.
+// submissions. Draft review feedback comes only from owner-matched submitted snapshots.
 export async function findAttempt(id:string,owner:string){
  const row=await db().prepare(`SELECT draft.*,
   (SELECT json_group_array(DISTINCT scoped.key)
    FROM attempts AS partial, json_each(partial.scope) AS scoped
    WHERE partial.parent_id=draft.id AND partial.owner=draft.owner AND partial.mode='partial') AS locked_question_ids
   FROM attempts AS draft WHERE draft.id=? AND draft.owner=?`).bind(id,owner).first<Row>();
- if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});return row;
+ if(!row)throw Object.assign(Error('找不到这份作答记录。'),{status:404});
+ if(row.status==='draft'){
+  const children=await db().prepare("SELECT id,status,error,results,scope FROM attempts WHERE parent_id=? AND owner=? AND paper_id=? AND mode='partial' ORDER BY submitted_at DESC,rowid DESC").bind(row.id,owner,row.paper_id).all<Pick<Row,'id'|'status'|'error'|'results'|'scope'>>();
+  row.partial_reviews=children.results.map(child=>({attemptId:child.id,status:child.status,error:child.error,results:(JSON.parse(child.results) as Grade[]).filter(g=>Object.hasOwn(JSON.parse(child.scope),g.questionId))}));
+ }
+ return row;
 }
 export const lockedQuestions=(row:Row):string[]=>JSON.parse(row.locked_question_ids||'[]');
 
@@ -48,7 +53,7 @@ export function publicAttempt(row:Row):Attempt{
  const currentPaperMax=paper.questions.reduce((sum,q)=>sum+q.points,0);
  const savedMax=results.length?results.reduce((sum,result)=>sum+result.maxScore,0):undefined;
  return {
-  mode:row.mode,parentDraftId:row.parent_id,scope,lockedQuestionIds:row.status==='draft'?lockedQuestions(row):undefined,
+  partialReviews:row.partial_reviews,mode:row.mode,parentDraftId:row.parent_id,scope,lockedQuestionIds:row.status==='draft'?lockedQuestions(row):undefined,
   paperMaxScore:scope?currentPaperMax:savedMax??currentPaperMax,
   id:row.id,paperId:row.paper_id,paperTitle:paper.title,status:row.status,
   answers:JSON.parse(row.answers),flags:JSON.parse(row.flags),results,
