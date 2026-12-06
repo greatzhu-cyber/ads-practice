@@ -43,3 +43,17 @@ yarn-error.log*
 
 # OS metadata
 .DS_Store
+
+# Private production data and local deployment configuration
+/content/
+/private/
+/private-content/
+/tests/
+/public/figures/
+/.openai/hosting.json
+*.db
+*.sqlite
+*.sqlite3
+*.pfx
+*.p12
+/ads-worker.json

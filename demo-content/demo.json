@@ -1,0 +1,62 @@
+{
+  "id": "public-demo",
+  "order": 0,
+  "label": "Demo",
+  "title": "Public demonstration",
+  "subtitle": "Synthetic examples; no production question data.",
+  "sourceName": "Synthetic demonstration",
+  "durationMinutes": 10,
+  "questions": [
+    {
+      "id": "demo-1",
+      "number": "1",
+      "type": "boolean",
+      "points": 1,
+      "title": "Demo arithmetic",
+      "statement": "1 + 1 = 2.",
+      "answer": "T",
+      "explanation": "This is intentionally public synthetic demonstration data.",
+      "topics": [
+        "Demo"
+      ]
+    },
+    {
+      "id": "demo-2",
+      "number": "2",
+      "type": "code",
+      "points": 3,
+      "title": "Demo function",
+      "statement": "Implement int Add(int a, int b). Inputs are integers between -100 and 100. This is a synthetic public example.",
+      "answer": "See the synthetic demonstration implementation.",
+      "explanation": "Return the sum of two integers.",
+      "topics": [
+        "Demo"
+      ],
+      "judge": {
+        "kind": "custom",
+        "template": "#include <stdio.h>\nint Add(int,int);\nint main(void){int a,b;if(scanf(\"%d%d\",&a,&b)!=2)return 1;printf(\"%d\\n\",Add(a,b));return 0;}\n{{USER_CODE}}",
+        "driverCode": "#include <stdio.h>\nint Add(int,int);\nint main(void){int a,b;if(scanf(\"%d%d\",&a,&b)!=2)return 1;printf(\"%d\\n\",Add(a,b));return 0;}\n{{USER_CODE}}",
+        "solutions": [
+          "int Add(int a,int b){return a+b;}"
+        ],
+        "starter": "int Add(int a,int b){\n    /* implementation */\n}",
+        "timeMs": 1000,
+        "memoryMb": 64,
+        "casePoints": [
+          1,
+          2
+        ],
+        "tests": [
+          {
+            "input": "2 3\n",
+            "output": "5\n"
+          },
+          {
+            "input": "-2 1\n",
+            "output": "-1\n"
+          }
+        ]
+      }
+    }
+  ]
+}
