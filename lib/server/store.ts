@@ -64,13 +64,18 @@ export function publicAttempt(row:Row):Attempt{
   sourceNotes:row.status==='draft'||scope?undefined:paper.sourceNotes
  };
 }
-export async function processAttempt(row:Row){
+export async function processAttempt(row:Row,onlyQuestionId?:string){
  if(row.status!=='judging')return row;
  const paper=getPaper(row.paper_id)!;const answers=JSON.parse(row.answers);const jobs:Job[]=JSON.parse(row.jobs);let error:string|null=null;
  try{
-  const judgeEnv={...runtime(),DB:db(),LOCAL_ATTEMPT_ID:row.id,LOCAL_OWNER:row.owner};
-  if(jobs.some(j=>!j.token&&j.verdict==='QUEUED'))await enqueueChunk(paper,answers,jobs,judgeEnv);
-  else await refreshJobs(paper,jobs,judgeEnv,answers);
+  const settings=runtime();
+  // Runtime binding objects can expose secrets through getters rather than enumerable properties.
+  const judgeEnv:JudgeEnv={JUDGE0_URL:settings.JUDGE0_URL,JUDGE0_TOKEN:settings.JUDGE0_TOKEN,
+   JUDGE0_C_ID:settings.JUDGE0_C_ID,JUDGE0_CPP_ID:settings.JUDGE0_CPP_ID,LOCAL_JUDGE_KEY:settings.LOCAL_JUDGE_KEY,
+   DB:db(),LOCAL_ATTEMPT_ID:row.id,LOCAL_OWNER:row.owner};
+  const activeJobs=onlyQuestionId?jobs.filter(j=>j.questionId===onlyQuestionId):jobs;
+  if(activeJobs.some(j=>!j.token&&j.verdict==='QUEUED'))await enqueueChunk(paper,answers,activeJobs,judgeEnv);
+  else await refreshJobs(paper,activeJobs,judgeEnv,answers);
  }catch(e){error=e instanceof Error?e.message:'评测服务暂不可用。';}
  // A refresh advances program jobs. Objective grades are fixed at submission.
  const savedGrades=new Map((JSON.parse(row.results) as Grade[]).map(grade=>[grade.questionId,grade]));

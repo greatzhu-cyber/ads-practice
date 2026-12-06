@@ -1,6 +1,8 @@
 import {timingSafeEqual} from 'node:crypto';
-import {runtime,db,json,failure} from '@/lib/server/store';
+import {runtime,db,json,failure,findAttempt,processAttempt,type Row} from '@/lib/server/store';
 import type {LocalPayload,LocalResult} from '@/lib/server/local-queue';
+import type {Job} from '@/lib/server/judge';
+import type {Grade} from '@/lib/types';
 
 export async function POST(req:Request){try{
  const key=runtime().LOCAL_JUDGE_KEY,provided=req.headers.get('x-local-judge-key')||'';
@@ -9,6 +11,29 @@ export async function POST(req:Request){try{
  if(Number(req.headers.get('content-length')||0)>1500000)return json({error:'Too large'},413);
  const raw=await req.text();if(new TextEncoder().encode(raw).length>1500000)return json({error:'Too large'},413);
  const body=JSON.parse(raw),now=Date.now();
+ // Machine-authenticated maintenance can resume an already submitted snapshot.
+ // It cannot submit drafts, change answers or assign a score supplied by the caller.
+ if(body.action==='advance-attempt'){
+  if(typeof body.attemptId!=='string'||!/^[a-f0-9-]{36}$/.test(body.attemptId)||typeof body.questionId!=='string'||body.questionId.length>200)
+   return json({error:'Invalid attempt'},400);
+  const stored=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(body.attemptId).first<Row>();
+  if(!stored)return json({error:'Not found'},404);
+  if(stored.status==='draft')return json({error:'Drafts cannot be submitted by a worker'},409);
+  const jobs:Job[]=JSON.parse(stored.jobs);
+  if(!jobs.some(j=>j.questionId===body.questionId))return json({error:'Question was not submitted'},404);
+  if(stored.status==='error'){
+   jobs.forEach(j=>{if(j.questionId===body.questionId&&j.verdict==='SYSTEM_ERROR'){
+    j.verdict='QUEUED';j.retry=(j.retry||0)+1;delete j.token;delete j.diagnostic;
+   }});
+   await db().prepare("UPDATE attempts SET status='judging',jobs=?,error=NULL,updated_at=? WHERE id=? AND owner=? AND status='error'")
+    .bind(JSON.stringify(jobs),now,stored.id,stored.owner).run();
+  }
+  const updated=await processAttempt(await findAttempt(stored.id,stored.owner),body.questionId);
+  const grade=(JSON.parse(updated.results) as Grade[]).find(g=>g.questionId===body.questionId);
+  return json({status:updated.status,error:updated.error,grade:grade&&{questionId:grade.questionId,score:grade.score,maxScore:grade.maxScore,verdict:grade.verdict,
+   cases:grade.cases?.map(({index,blank,verdict,points,maxPoints,timeMs,memoryKb})=>({index,blank,verdict,points,maxPoints,timeMs,memoryKb}))},
+   backend:(JSON.parse(updated.jobs) as Job[]).some(j=>j.questionId===body.questionId&&j.token?.startsWith('local:'))?'local':'Judge0'});
+ }
  // Authenticated fixed-code probe checks the complete Site -> PC -> Site path
  // without touching any visitor's attempts, answers or grades.
  if(body.action==='probe'){
