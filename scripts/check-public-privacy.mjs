@@ -21,5 +21,9 @@ for(const file of paths){
   if(!/(?:^|\.)(?:invalid|test|example)$|^users\.noreply\.github\.com$|^(?:example\.com|example\.org)$/i.test(match[1]))findings.push(file+': non-placeholder email');
  }
 }
+const historicalPaths=execFileSync('git',['rev-list','--objects','--all'],{encoding:'utf8'}).split('\n').map(line=>line.slice(line.indexOf(' ')+1));
+for(const file of historicalPaths)if(blocked.test(file))findings.push('history: blocked private path');
+const commitEmails=execFileSync('git',['log','--all','--format=%ae%n%ce'],{encoding:'utf8'}).trim().split(/\s+/);
+for(const email of commitEmails)if(email&&!/^[^@]+@(?:example\.invalid|users\.noreply\.github\.com|github\.com)$/i.test(email))findings.push('history: identifying commit email');
 if(findings.length){console.error([...new Set(findings)].join('\n'));process.exit(1);}
 console.log(`Public privacy guard passed (${paths.length} tracked files).`);
