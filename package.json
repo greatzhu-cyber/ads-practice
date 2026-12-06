@@ -7,14 +7,15 @@
   },
   "scripts": {
     "install:ci": "bash scripts/install-pnpm.sh",
-    "dev": "node scripts/run-framework.mjs dev",
-    "build": "node scripts/run-framework.mjs build",
+    "dev": "node scripts/prepare-public-demo.mjs && node scripts/run-framework.mjs dev",
+    "build": "node scripts/prepare-public-demo.mjs && node scripts/run-framework.mjs build",
     "start": "node --import ./scripts/sites-env.mjs ./node_modules/wrangler/bin/wrangler.js dev --config dist/server/wrangler.json --local --persist-to .wrangler/state --ip 127.0.0.1 --inspector-port 0",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
     "db:generate": "drizzle-kit generate",
-    "test": "node --import tsx --test tests/*.test.ts",
-    "test:api": "node --import ./scripts/sites-env.mjs tests/api.integration.mjs",
-    "content:validate": "node scripts/validate-content.mjs"
+    "test": "node --import tsx --test tests-public/*.test.ts",
+    "test:api": "node --import ./scripts/sites-env.mjs tests-public/api.integration.mjs",
+    "content:validate": "node scripts/validate-content.mjs",
+    "privacy:check": "node scripts/check-public-privacy.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
