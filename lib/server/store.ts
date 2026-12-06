@@ -53,6 +53,7 @@ export function publicAttempt(row:Row):Attempt{
  const currentPaperMax=paper.questions.reduce((sum,q)=>sum+q.points,0);
  const savedMax=results.length?results.reduce((sum,result)=>sum+result.maxScore,0):undefined;
  return {
+  judgeBackend:(JSON.parse(row.jobs) as Job[]).some(j=>j.token?.startsWith('local:'))?'本地 OJ':undefined,
   partialReviews:row.partial_reviews,mode:row.mode,parentDraftId:row.parent_id,scope,lockedQuestionIds:row.status==='draft'?lockedQuestions(row):undefined,
   paperMaxScore:scope?currentPaperMax:savedMax??currentPaperMax,
   id:row.id,paperId:row.paper_id,paperTitle:paper.title,status:row.status,
@@ -67,8 +68,9 @@ export async function processAttempt(row:Row){
  if(row.status!=='judging')return row;
  const paper=getPaper(row.paper_id)!;const answers=JSON.parse(row.answers);const jobs:Job[]=JSON.parse(row.jobs);let error:string|null=null;
  try{
-  if(jobs.some(j=>!j.token&&j.verdict==='QUEUED'))await enqueueChunk(paper,answers,jobs,runtime());
-  else await refreshJobs(paper,jobs,runtime());
+  const judgeEnv={...runtime(),DB:db(),LOCAL_ATTEMPT_ID:row.id,LOCAL_OWNER:row.owner};
+  if(jobs.some(j=>!j.token&&j.verdict==='QUEUED'))await enqueueChunk(paper,answers,jobs,judgeEnv);
+  else await refreshJobs(paper,jobs,judgeEnv,answers);
  }catch(e){error=e instanceof Error?e.message:'评测服务暂不可用。';}
  // A refresh advances program jobs. Objective grades are fixed at submission.
  const savedGrades=new Map((JSON.parse(row.results) as Grade[]).map(grade=>[grade.questionId,grade]));
