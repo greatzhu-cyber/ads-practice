@@ -10,12 +10,30 @@ function url(env:JudgeEnv){const u=env.JUDGE0_URL;if(!u)throw Error('尚未连�
 async function remote(env:JudgeEnv,path:string,body?:unknown):Promise<any>{
  const headers:Record<string,string>={'Content-Type':'application/json','Accept':'application/json'};
  if(env.JUDGE0_TOKEN)headers['X-Auth-Token']=env.JUDGE0_TOKEN;
- let response:Response;
- try{response=await fetch(url(env)+path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(20000)});}catch{throw Error('评测服务连接超时。已保存作答，请稍后重试评测。');}
- if(!response.ok){const status=response.status;await response.text();throw Error(status===429?'评测服务繁忙（请求限流），请稍后重试。':`评测服务暂不可用（HTTP ${status}），不会将服务故障计为答错。`);}
- return response.json();
+ // Reads may be retried safely. Never automatically replay a POST: a gateway
+ // error can occur after the provider has already accepted the submissions.
+ const attempts=body?1:2;
+ for(let attempt=0;attempt<attempts;attempt++){
+  let response:Response;
+  try{response=await fetch(url(env)+path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(10000)});}catch{
+   if(attempt+1<attempts)continue;
+   throw Error('评测服务连接超时。已保存作答，请稍后重试评测。');
+  }
+  if(!response.ok){const status=response.status;await response.text();
+   if([502,503,504].includes(status)&&attempt+1<attempts){await new Promise(resolve=>setTimeout(resolve,500));continue;}
+   throw Error(status===429?'评测服务繁忙（请求限流），请稍后重试。':`外部编译评测接口暂不可用（HTTP ${status}），不会将服务故障计为答错。请保留本次记录，服务恢复后重试评测。`);
+  }
+  return response.json();
+ }
+ throw Error('评测服务暂不可用。');
 }
-export async function judgeHealth(env:JudgeEnv){const r=await remote(env,'/config_info');return {engine:'Judge0',available:!r.maintenance_mode,networkDisabled:r.allow_enable_network===false};}
+export async function judgeHealth(env:JudgeEnv){
+ const config=await remote(env,'/config_info');
+ // config_info can be served by a different region from submissions. Probe
+ // the actual result API with a nonexistent token; never create a health job.
+ const probe=await remote(env,'/submissions/batch?tokens=00000000-0000-0000-0000-000000000000&fields=token,status');
+ return {engine:'Judge0',available:!config.maintenance_mode&&Array.isArray(probe.submissions),networkDisabled:config.allow_enable_network===false};
+}
 export function objectiveGrade(q:Question,a:Answer|undefined):Grade{
  let verdict='UNANSWERED',score=0;
  if(q.excluded)verdict='EXCLUDED';
