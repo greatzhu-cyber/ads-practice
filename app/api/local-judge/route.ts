@@ -3,8 +3,8 @@ import {runtime,db,json,failure} from '@/lib/server/store';
 import type {LocalPayload,LocalResult} from '@/lib/server/local-queue';
 
 export async function POST(req:Request){try{
- const key=runtime().LOCAL_JUDGE_KEY,provided=req.headers.get('authorization')||'';
- const expected=new TextEncoder().encode('Bearer '+(key||'')),actual=new TextEncoder().encode(provided);
+ const key=runtime().LOCAL_JUDGE_KEY,provided=req.headers.get('x-local-judge-key')||'';
+ const expected=new TextEncoder().encode(key||''),actual=new TextEncoder().encode(provided);
  if(!key||actual.length!==expected.length||!timingSafeEqual(actual,expected))return json({error:'Unauthorized'},401);
  if(Number(req.headers.get('content-length')||0)>1500000)return json({error:'Too large'},413);
  const raw=await req.text();if(new TextEncoder().encode(raw).length>1500000)return json({error:'Too large'},413);
